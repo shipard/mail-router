@@ -20,7 +20,7 @@ certbot certonly --standalone -d mail.shipard.email
 ## 2. Instalace
 
 ```bash
-git clone <repo> /tmp/mail-router
+git clone https://github.com/shipard/mail-router.git /tmp/mail-router
 cd /tmp/mail-router
 sudo ./install.sh
 ```

@@ -71,6 +71,38 @@ systemctl restart shipard-mail-router-receiver
 Pokud teď najede, máš jistotu, že problém je v sandboxu. V LXC container je
 `ProtectSystem=strict` často sporné — izolace je už na úrovni kontejneru.
 
+### Varianta: unity správně, restart nepomáhá, až reboot ano
+
+**Symptom (reálně potkáno 2026-08):** stejné `EROFS` na kanonické cestě
+`/run/shipard-mail-router/lmtp.sock`, `diff` nasazených unit proti repu
+čistý (`RuntimeDirectory` i `ReadWritePaths` v pořádku), `daemon-reload`
++ restart služeb nepomůže — pomůže až reboot stroje.
+
+**Pravděpodobná příčina:** rozbité stohování mountů za běhu — bind
+mount pro Postfix chroot (`/etc/fstab`) + `RuntimeDirectory` +
+sandbox namespace služeb. Typicky po opakovaném `mount -a`,
+`install.sh`, nebo aktualizaci za běhu služeb: na `/run/…` vznikne
+stožený/duplicitní mount, který whitelist `ReadWritePaths` při stavbě
+namespace už nepokrývá. (Mechanismus nebyl forenzně potvrzen — stroj
+byl rebootnut dřív.)
+
+**Diagnostika příště, před rebootem:**
+
+```bash
+findmnt -R /run/shipard-mail-router
+findmnt -R /var/spool/postfix/var/run/shipard-mail-router
+# podezřelé: víc než jeden záznam na téže cestě (stožené mounty),
+# nebo ro/ properties
+```
+
+**Fix bez rebootu (zkusit v tomto pořadí):** odpojit stožené mounty
+(`umount` opakovaně, dokud cesta nezmizí z findmnt), `mount -a` jednou,
+`systemctl restart shipard-mail-router.target`. Když nic — reboot je
+známý fungující fix.
+
+**Prevence:** nespouštět `mount -a` / `install.sh` přes běžící služby;
+při aktualizaci: stop target → aktualizace → start target.
+
 ## Bind mount nevzniká po instalaci
 
 **Symptom:** Po `install.sh` instalaci neexistuje
