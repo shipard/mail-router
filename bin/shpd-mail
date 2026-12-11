@@ -39,6 +39,9 @@ readonly POSTFIX_UNITS="postfix*"
 readonly RSPAMD_SRC="deploy/rspamd/local.d"
 readonly RSPAMD_LOCAL_D="/etc/rspamd/local.d"
 readonly CLAMAV_UNITS=(clamav-daemon.service clamav-freshclam.service)
+# certbot deploy hook (#208 D21): reloads Postfix after a renewal.
+readonly CERTBOT_HOOK_SRC="deploy/letsencrypt/shpd-mail-postfix"
+readonly CERTBOT_HOOK="/etc/letsencrypt/renewal-hooks/deploy/shpd-mail-postfix"
 
 SRC_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 readonly SRC_DIR
@@ -285,6 +288,16 @@ sync_rspamd() {
     ensure_antivirus_units "$antivirus"
 }
 
+# The certbot deploy hook is a file the router owns (U40).
+sync_certbot_hook() {
+    if cmp -s "$SRC_DIR/$CERTBOT_HOOK_SRC" "$CERTBOT_HOOK"; then
+        info "$CERTBOT_HOOK up to date"
+    else
+        install -D -m 0755 -o root -g root "$SRC_DIR/$CERTBOT_HOOK_SRC" "$CERTBOT_HOOK"
+        info "$CERTBOT_HOOK installed"
+    fi
+}
+
 # antispam.antivirus (#208 U34): ClamAV takes about 1 GB of RAM, so a
 # machine with the antivirus off does not run it at all.
 ensure_antivirus_units() {
@@ -363,6 +376,8 @@ cmd_install() {
     ensure_postfix_bridge
     step "rspamd configuration ($RSPAMD_SRC)"
     sync_rspamd
+    step "certbot deploy hook"
+    sync_certbot_hook
 
     cat <<EOF
 
@@ -404,6 +419,8 @@ upgrade_plan() {
     UP_PKGS=$full UP_DEPS=$full UP_CODE=$full UP_UNITS=$full UP_RSPAMD=$full UP_RESTART=0
     grep -qx 'deploy/packages.txt' <<<"$changed" && UP_PKGS=1
     grep -q "^$RSPAMD_SRC/" <<<"$changed" && UP_RSPAMD=1
+    UP_HOOK=$full
+    grep -qx "$CERTBOT_HOOK_SRC" <<<"$changed" && UP_HOOK=1
     grep -qx 'pyproject.toml' <<<"$changed" && UP_DEPS=1
     grep -q '^mail_router/' <<<"$changed" && UP_CODE=1
     grep -q '^deploy/systemd/' <<<"$changed" && UP_UNITS=1
@@ -478,6 +495,7 @@ cmd_upgrade() {
     plan_line "$UP_CODE" "migrate queue.db / journal.db schema (only adds, #208 U12)"
     plan_line "$UP_UNITS" "refresh systemd units + daemon-reload (deploy/systemd/)"
     plan_line "$UP_RSPAMD" "copy rspamd configuration, restart rspamd if changed ($RSPAMD_SRC/)"
+    plan_line "$UP_HOOK" "install the certbot deploy hook ($CERTBOT_HOOK_SRC)"
     plan_line "$UP_RESTART" "systemctl restart $TARGET (timers: daemon-reload only)"
     plan_line 1 "write $REVISION_FILE"
     plan_line 1 "status"
@@ -531,6 +549,10 @@ upgrade_after_pull() {
     if [[ $UP_RSPAMD -eq 1 ]]; then
         step "rspamd configuration"
         sync_rspamd
+    fi
+    if [[ $UP_HOOK -eq 1 ]]; then
+        step "certbot deploy hook"
+        sync_certbot_hook
     fi
     if [[ $UP_RESTART -eq 1 ]]; then
         step "restart"
@@ -609,6 +631,14 @@ cmd_status() {
     if ! have_venv; then
         echo "Queue and lookup: venv missing — sudo shpd-mail install"
         return 0
+    fi
+    # The same services the report sends to the hosting (#208 U39).
+    local services_json
+    if services_json="$(admin services --json 2>/dev/null)"; then
+        echo "Mail services (antispam, antivirus):"
+        json_get '"\n".join("  %-46s %s%s" % (r["unit"], r["state"],
+            "" if r["state"] == "active" else "    ! " + r["effect"]) for r in d)' <<<"$services_json"
+        echo
     fi
     local data
     if ! data="$(admin status-data --json 2>&1)"; then
@@ -789,7 +819,11 @@ cmd_doctor() {
     fi
 
     # antispam in front of Postfix (#208 D15–D22)
-    [[ $config_ok -eq 1 ]] && doctor_rspamd
+    if [[ $config_ok -eq 1 ]]; then
+        doctor_services
+        doctor_rspamd
+        doctor_mail_checks
+    fi
 
     # sockets (only meaningful while the router runs)
     if [[ $ROUTER_ACTIVE -eq 1 ]]; then
@@ -899,6 +933,49 @@ cmd_postfix() {
             ;;
         *) die "usage: shpd-mail postfix check [--json] | apply" ;;
     esac
+}
+
+# Postfix, rspamd, Redis, unbound and (with the antivirus) ClamAV — the
+# same list as `status` and the report (U39).
+doctor_services() {
+    local line names=()
+    while IFS= read -r line; do
+        case "$line" in
+            OK*) names+=("${line#OK }") ;;
+            FAIL*) fail "${line#FAIL }" ;;
+        esac
+    done < <(admin services --json 2>/dev/null | json_get '"\n".join(
+        ("OK %s" % r["name"]) if r["state"] == "active" else
+        ("FAIL %s is %s (%s) — sudo systemctl start %s; journalctl -u %s" % (
+            r["unit"], r["state"], r["effect"], r["unit"], r["unit"]))
+        for r in d)' 2>/dev/null || echo "FAIL services did not run")
+    [[ ${#names[@]} -gt 0 ]] && ok "mail services active: ${names[*]}"
+    return 0
+}
+
+# TLS certificate (U40) and DNS of the domains (U41); root, because the
+# certificate is usually readable by root only.
+doctor_mail_checks() {
+    if [[ $EUID -ne 0 ]]; then
+        warn "TLS and DNS not checked — run as root: sudo shpd-mail doctor"
+        return 0
+    fi
+    local level text
+    while read -r level text; do
+        case "$level" in
+            FAIL) fail "$text" ;;
+            WARN) warn "$text" ;;
+            OK) ok "$text" ;;
+            *) fail "mail-checks: $level $text" ;;
+        esac
+    done < <(admin_root mail-checks 2>&1 || true)
+    if [[ ! -d /etc/letsencrypt ]]; then
+        warn "certbot is not installed — sudo shpd-mail install"
+    elif cmp -s "$SRC_DIR/$CERTBOT_HOOK_SRC" "$CERTBOT_HOOK"; then
+        ok "certbot deploy hook $CERTBOT_HOOK"
+    else
+        warn "certbot deploy hook $CERTBOT_HOOK missing or changed — sudo shpd-mail install"
+    fi
 }
 
 # The rspamd files the router owns must match the repository (U31).

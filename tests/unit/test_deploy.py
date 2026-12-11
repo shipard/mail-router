@@ -61,3 +61,23 @@ def test_report_timer():
     assert unit_values(name, "Timer", "OnBootSec") == ["1min"]
     assert unit_values(name, "Timer", "OnUnitActiveSec") == ["5min"]
     assert unit_values(name, "Timer", "RandomizedDelaySec") == ["30s"]
+
+
+DEPLOY = SYSTEMD.parent
+
+
+def test_antispam_packages():
+    """U30: distribution packages of the antispam, certbot and dig."""
+    packages = {line.split("#")[0].strip()
+                for line in (DEPLOY / "packages.txt").read_text().splitlines()} - {""}
+    assert {"rspamd", "redis-server", "unbound", "clamav-daemon", "clamav-freshclam",
+            "certbot", "bind9-dnsutils", "postfix"} <= packages
+
+
+def test_certbot_deploy_hook():
+    """U40: reloads Postfix, executable, marked as owned by the router."""
+    hook = DEPLOY / "letsencrypt" / "shpd-mail-postfix"
+    text = hook.read_text()
+    assert text.startswith("#!/bin/sh\n# spravuje shpd-mail")
+    assert "systemctl reload postfix" in text
+    assert hook.stat().st_mode & 0o111

@@ -81,13 +81,43 @@ def systemctl_is_active(unit: str) -> str:
     return state if _STATE_RE.match(state) else "unknown"
 
 
-def services(config: Config, unit_state: UnitState = systemctl_is_active) -> dict[str, str]:
-    """Names as §5.3a has them; the lookup-sync timer only when configured."""
+#: Services in front of the router (#208 D20, U39): short name → unit, and
+#: what it means for mail when it is not running (status, doctor).
+ANTISPAM_SERVICES: dict[str, tuple[str, str]] = {
+    "postfix": ("postfix.service", "no mail is received"),
+    "rspamd": ("rspamd.service", "mail passes without the spam and virus check"),
+    "redis": ("redis-server.service", "rspamd runs without its cache and history"),
+    "unbound": ("unbound.service", "rspamd DNS checks (RBL, SPF) fail"),
+}
+ANTIVIRUS_SERVICES: dict[str, tuple[str, str]] = {
+    "clamd": ("clamav-daemon.service", "attachments are not scanned for viruses"),
+    "freshclam": ("clamav-freshclam.service", "virus signatures are not updated"),
+}
+
+
+def antispam_services(config: Config) -> dict[str, tuple[str, str]]:
+    """The machine services the report, ``status`` and ``doctor`` watch;
+    ClamAV only with ``antispam.antivirus`` on."""
+    result = dict(ANTISPAM_SERVICES)
+    if config.antispam.antivirus:
+        result.update(ANTIVIRUS_SERVICES)
+    return result
+
+
+def service_units(config: Config) -> dict[str, str]:
+    """Short name (§5.3a, without ``.service``) → systemd unit."""
     units = {name: f"{UNIT_PREFIX}{name}.service" for name in ("policy", "receiver", "worker")}
     if config.lookup_sync is not None:
         units["lookup-sync.timer"] = f"{UNIT_PREFIX}lookup-sync.timer"
     units["prune.timer"] = f"{UNIT_PREFIX}prune.timer"
-    return {name: unit_state(unit) for name, unit in units.items()}
+    units.update({name: unit for name, (unit, _) in antispam_services(config).items()})
+    return units
+
+
+def services(config: Config, unit_state: UnitState = systemctl_is_active) -> dict[str, str]:
+    """Names as §5.3a has them; the lookup-sync timer only when configured.
+    The list is open (D20): the hosting watches every name it gets."""
+    return {name: unit_state(unit) for name, unit in service_units(config).items()}
 
 
 def _lookup(config: Config) -> dict[str, Any]:

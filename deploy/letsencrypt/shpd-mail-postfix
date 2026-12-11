@@ -1,0 +1,9 @@
+#!/bin/sh
+# spravuje shpd-mail, přepíše upgrade (shipard-mail-router, #208 D21)
+#
+# certbot deploy hook: after a renewed certificate, Postfix reloads so that
+# it reads the new files (postfix.tls_cert / tls_key in config.yaml).
+# Installed by `shpd-mail install` to
+# /etc/letsencrypt/renewal-hooks/deploy/shpd-mail-postfix.
+set -eu
+systemctl reload postfix

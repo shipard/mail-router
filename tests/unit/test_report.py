@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -13,6 +14,7 @@ import pytest
 from mail_router import __version__
 from mail_router import journal as journal_schema
 from mail_router import queue as queue_schema
+from mail_router import report as report_module
 from mail_router.config import Config, JournalConfig, LookupSyncConfig, ReportConfig
 from mail_router.journal import Journal, VerdictRecord, utc_ts
 from mail_router.logging_setup import JsonFormatter
@@ -114,8 +116,12 @@ def _mail(config: Config) -> None:
 def test_build_matches_the_contract_example(config, revision):
     _mail(config)
     report = build(config, NOW, unit_state=active, revision_file=revision)
+    # The services list is open (§5.3a, D20): the example's names plus ours.
+    assert set(report["services"]) >= set(CONTRACT_EXAMPLE["services"])
+    assert set(report["services"].values()) == {"active"}
     assert _shape(report) == _shape(CONTRACT_EXAMPLE) | {
         "queue": _shape(CONTRACT_EXAMPLE["queue"]) | {"oldestPendingAge": "int"},
+        "services": {name: "str" for name in report["services"]},
     }
     assert report["format"] == FORMAT
     assert report["generatedAt"] == "2026-12-11T12:00:03Z"
@@ -146,8 +152,10 @@ def test_build_without_revision_sync_or_systemctl(config, tmp_path):
     report = build(config, NOW, unit_state=lambda unit: "unknown",
                    revision_file=tmp_path / "missing")
     assert report["router"]["revision"] is None
-    assert report["services"] == {"policy": "unknown", "receiver": "unknown",
-                                  "worker": "unknown", "prune.timer": "unknown"}
+    assert set(report["services"]) == {"policy", "receiver", "worker", "prune.timer",
+                                       "postfix", "rspamd", "redis", "unbound", "clamd",
+                                       "freshclam"}
+    assert set(report["services"].values()) == {"unknown"}
     assert report["lookup"]["syncConfigured"] is False
     assert report["lookup"]["lastSyncOkAt"] is None
 
@@ -248,3 +256,57 @@ def test_key_is_never_logged(config, revision, caplog, handler):
 def test_not_configured_exits_two(config, revision):
     config.report = None
     assert send_once(config, unit_state=active, revision_file=revision) == 2
+
+
+# --- services (#208 D20, U39) -------------------------------------------------
+
+
+def test_services_with_antivirus(config):
+    asked = []
+
+    def state(unit: str) -> str:
+        asked.append(unit)
+        return "inactive" if unit == "clamav-daemon.service" else "active"
+
+    services = report_module.services(config, state)
+    assert {k: v for k, v in services.items() if k in (
+        "postfix", "rspamd", "redis", "unbound", "clamd", "freshclam")} == {
+        "postfix": "active", "rspamd": "active", "redis": "active", "unbound": "active",
+        "clamd": "inactive", "freshclam": "active"}
+    assert {"postfix.service", "rspamd.service", "redis-server.service", "unbound.service",
+            "clamav-daemon.service", "clamav-freshclam.service"} <= set(asked)
+    # Names the hosting accepts (RouterReport::SERVICE_PATTERN), at most 32.
+    assert all(re.fullmatch(r"[A-Za-z0-9@._-]{1,64}", n) for n in services)
+    assert len(services) <= 32
+
+
+def test_services_without_antivirus(config):
+    config.antispam.antivirus = False
+    services = report_module.services(config, active)
+    assert "clamd" not in services and "freshclam" not in services
+    assert {"postfix", "rspamd", "redis", "unbound"} <= set(services)
+
+
+def test_admin_services_verb_matches_the_report(tmp_path, monkeypatch, capsys):
+    """status and doctor read `services --json`: the same names as the report."""
+    import yaml
+
+    from mail_router.admin import main
+
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump({
+        "policy_socket": "/run/x/p.sock", "lmtp_socket": "/run/x/l.sock",
+        "queue_db": str(tmp_path / "q.db"), "lookup_file": str(tmp_path / "l.json"),
+        "antispam": {"antivirus": False},
+    }))
+    monkeypatch.setattr(report_module, "systemctl_is_active",
+                        lambda unit: "failed" if unit == "rspamd.service" else "active")
+    assert main(["--config", str(path), "services", "--json"]) == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert [(r["name"], r["unit"], r["state"]) for r in rows] == [
+        ("postfix", "postfix.service", "active"),
+        ("rspamd", "rspamd.service", "failed"),
+        ("redis", "redis-server.service", "active"),
+        ("unbound", "unbound.service", "active"),
+    ]
+    assert all(r["effect"] for r in rows)

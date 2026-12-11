@@ -22,7 +22,7 @@ from typing import Any
 
 import httpx
 
-from . import __version__, postfix, report, rspamd
+from . import __version__, dns, postfix, report, rspamd, tls
 from . import journal as journal_schema
 from . import queue as queue_schema
 from .address import parse_recipient
@@ -655,6 +655,51 @@ def cmd_postfix_apply(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# services, TLS and DNS for status / doctor (#208 D20, D21, U39–U41)
+# ---------------------------------------------------------------------------
+
+
+def cmd_services(args: argparse.Namespace) -> int:
+    """The machine services the report sends, with their state — status and
+    doctor show exactly these (U39)."""
+    config = _load(args.config)
+    rows = [
+        {"name": name, "unit": unit, "state": report.systemctl_is_active(unit),
+         "effect": effect}
+        for name, (unit, effect) in report.antispam_services(config).items()
+    ]
+    if args.json:
+        _print_json(rows)
+    else:
+        for r in rows:
+            print(f"{r['name']:<10} {r['unit']:<28} {r['state']}")
+    return 0
+
+
+def cmd_mail_checks(args: argparse.Namespace) -> int:
+    """TLS certificate and DNS (doctor, as root: the certificate may be
+    readable by root only). Lines of OK / WARN / FAIL."""
+    config = _load(args.config)
+    try:
+        hostname = postfix.Postconf().get(["myhostname"]).get("myhostname")
+    except postfix.PostfixError:
+        hostname = None
+    findings = tls.check(config.postfix.tls_cert, hostname)
+    try:
+        hosts = postfix.lookup_hosts(config.lookup_file)
+    except postfix.PostfixError as exc:
+        findings.append(("WARN", f"DNS not checked: {exc}"))
+    else:
+        findings.extend(dns.check(hosts, hostname))
+    if args.json:
+        _print_json([list(f) for f in findings])
+    else:
+        for level, text in findings:
+            print(f"{level:<5} {text}")
+    return 1 if any(level == "FAIL" for level, _ in findings) else 0
+
+
+# ---------------------------------------------------------------------------
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -733,6 +778,14 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("list-dlq", help="list recent dead-letter items (JSON lines)")
     p.add_argument("--limit", type=int, default=50)
     p.set_defaults(func=cmd_list_dlq)
+
+    p = sub.add_parser("services", help="state of postfix, rspamd, redis, unbound, ClamAV")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_services)
+
+    p = sub.add_parser("mail-checks", help="TLS certificate and DNS of the domains (doctor)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_mail_checks)
 
     p = sub.add_parser("postfix-check", help="managed main.cf keys that differ (read-only)")
     p.add_argument("--json", action="store_true")
