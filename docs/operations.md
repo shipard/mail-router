@@ -116,7 +116,7 @@ policy (cizí doména, velikost, TLS, blacklist) — o tom ví jen jeho journal:
 sudo shpd-mail trace alice@example.org --postfix --since 2d
 ```
 
-`--postfix` přidá řádky `journalctl -u postfix@-.service` s hledaným
+`--postfix` přidá řádky `journalctl -u 'postfix*'` s hledaným
 textem. Když nenajde nic ani tam, zpráva na tento server vůbec nedorazila
 (MX záznam domény, chyba u odesílatele).
 
@@ -354,7 +354,7 @@ Všechny služby logují do journaldu jako JSON, jeden záznam na řádek:
 ```bash
 sudo shpd-mail logs -f              # všechny unity shipard-mail-router*
 sudo shpd-mail logs -n 500          # posledních 500 řádků
-sudo shpd-mail logs -f --postfix    # + Postfix (postfix@-.service)
+sudo shpd-mail logs -f --postfix    # + Postfix (postfix.service, starší postfix@-.service)
 
 # jedna služba nebo časové okno — přímo journalctl:
 journalctl -u shipard-mail-router-worker --since "1 hour ago"

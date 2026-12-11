@@ -30,6 +30,8 @@ readonly SYSTEMD_DIR="/etc/systemd/system"
 readonly TARGET="shipard-mail-router.target"
 readonly SERVICES=(policy receiver worker)
 readonly ADMIN="$VENV_DIR/bin/shipard-mail-router-admin"
+# Ubuntu 26.04 runs postfix.service; older Debian/Ubuntu postfix@-.service.
+readonly POSTFIX_UNITS="postfix*"
 
 SRC_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 readonly SRC_DIR
@@ -722,7 +724,7 @@ cmd_logs() {
                 n="$2"
                 shift
                 ;;
-            --postfix) args+=(-u 'postfix@-.service') ;;
+            --postfix) args+=(-u "$POSTFIX_UNITS") ;;
             *) die "logs: unknown option $1" ;;
         esac
         shift
@@ -791,7 +793,7 @@ cmd_trace() {
         # domain, size, TLS): only its own journal knows about those.
         echo
         echo "== Postfix journal since $since matching '$query'"
-        journalctl -u postfix@-.service --since "$(journal_since "$since")" --no-pager \
+        journalctl -u "$POSTFIX_UNITS" --since "$(journal_since "$since")" --no-pager \
             -o short-iso -g "$(regex_escape "$query")" || true
     fi
 }
