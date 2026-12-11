@@ -9,6 +9,7 @@ managed elsewhere on purpose, and mail keeps flowing. Uses ``dig``
 
 from __future__ import annotations
 
+import ipaddress
 import subprocess
 from collections.abc import Callable, Iterable
 
@@ -35,6 +36,13 @@ def dig(args: list[str], run: Runner = subprocess.run) -> list[str]:
             if line.strip() and not line.startswith(";")]
 
 
+def _is_public(value: str) -> bool:
+    try:
+        return ipaddress.ip_address(value).is_global
+    except ValueError:
+        return False
+
+
 def _name(value: str) -> str:
     return value.strip().rstrip(".").lower()
 
@@ -56,10 +64,13 @@ def check(domains: Iterable[str], hostname: str | None, *,
             else:
                 findings.append(("WARN", f"DNS {domain}: MX {', '.join(mx)}, not {host} "
                                          "(myhostname of Postfix)"))
+        # Only public addresses: the resolver may synthesise 127.0.1.1 for
+        # the local host name, and CNAME targets are names, not addresses.
         addresses = [a for rtype in ("A", "AAAA") for a in dig([rtype, host], run)
-                     if not a.endswith(".")]  # skip CNAME targets
+                     if _is_public(a)]
         if not addresses:
-            findings.append(("WARN", f"DNS {host}: no A/AAAA record — reverse DNS not checked"))
+            findings.append(("WARN", f"DNS {host}: no public A/AAAA record — "
+                                     "reverse DNS not checked"))
         for address in addresses:
             ptr = [_name(p) for p in dig(["-x", address], run)]
             if host in ptr:

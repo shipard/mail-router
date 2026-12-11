@@ -86,29 +86,39 @@ def fake_dig(answers: dict[tuple[str, ...], str]):
 def test_dns_all_fine():
     run = fake_dig({
         ("MX", "shipard.email"): "10 mx.example.org.\n",
-        ("A", "mx.example.org"): "192.0.2.25\n",
-        ("-x", "192.0.2.25"): "mx.example.org.\n",
+        ("A", "mx.example.org"): "mx.example.org.\n8.8.4.25\n",
+        ("-x", "8.8.4.25"): "mx.example.org.\n",
     })
     assert dns.check(["shipard.email"], "mx.example.org", run=run) == [
         ("OK", "DNS shipard.email: MX mx.example.org"),
-        ("OK", "DNS PTR 192.0.2.25 → mx.example.org"),
+        ("OK", "DNS PTR 8.8.4.25 → mx.example.org"),
     ]
 
 
 def test_dns_deviations_are_warnings():
     run = fake_dig({
         ("MX", "a.example"): "10 elsewhere.example.net.\n",
-        ("A", "mx.example.org"): "192.0.2.25\n",
-        ("AAAA", "mx.example.org"): "2001:db8::25\n",
-        ("-x", "192.0.2.25"): "host-25.isp.example.\n",
+        ("A", "mx.example.org"): "8.8.4.25\n",
+        ("AAAA", "mx.example.org"): "2a00:1450::25\n",
+        ("-x", "8.8.4.25"): "host-25.isp.example.\n",
     })
     findings = dns.check(["a.example", "b.example"], "mx.example.org", run=run)
     assert [f[0] for f in findings] == ["WARN"] * 4
     text = "\n".join(f[1] for f in findings)
     assert "a.example: MX elsewhere.example.net, not mx.example.org" in text
     assert "b.example: no MX record" in text
-    assert "PTR 192.0.2.25 → host-25.isp.example" in text
-    assert "PTR 2001:db8::25 → none" in text
+    assert "PTR 8.8.4.25 → host-25.isp.example" in text
+    assert "PTR 2a00:1450::25 → none" in text
+
+
+def test_dns_skips_loopback_and_private_addresses():
+    run = fake_dig({
+        ("MX", "a.example"): "10 mx.example.org.\n",
+        ("A", "mx.example.org"): "127.0.1.1\n10.0.0.5\n",
+    })
+    findings = dns.check(["a.example"], "mx.example.org", run=run)
+    assert findings[-1] == ("WARN", "DNS mx.example.org: no public A/AAAA record — "
+                                    "reverse DNS not checked")
 
 
 def test_dns_without_dig_or_hostname():
