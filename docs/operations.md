@@ -53,13 +53,23 @@ Router se ovládá přes `shipard-mail-router.target`, který sdružuje všechny
 služby (policy, receiver, worker). Target samotný běh nespouští — jen reprezentuje
 celou skupinu.
 
+Vazby: target služby chce (`Wants=`), služby jsou jeho součástí (`PartOf=`).
+`start`, `stop` a `restart` targetu tedy působí na všechny tři a při bootu
+se spustí všechny tři. Zastavení, restart nebo pád **jedné** služby ostatní
+nechá běžet — hlavně worker může stát (údržba, výpadek hostingu) a příjem
+dál plní frontu (`docs/architecture.md` → Tři procesy). Target přitom
+zůstává `active`; zastavenou službu hlásí `shpd-mail doctor` jako FAIL.
+
 ```bash
 # Vše najednou
 systemctl start    shipard-mail-router.target
 systemctl stop     shipard-mail-router.target
 systemctl restart  shipard-mail-router.target
 
-# Jednotlivě (když chceš oprášit jen worker kvůli hotfixu)
+# Jednotlivě (když chceš oprášit jen worker kvůli hotfixu);
+# policy a receiver běží dál, pošta čeká ve frontě jako pending
+systemctl stop     shipard-mail-router-worker
+systemctl start    shipard-mail-router-worker
 systemctl restart  shipard-mail-router-worker
 
 # Enable at boot
@@ -308,8 +318,12 @@ Ověř, že oba zpracovávají:
 sudo shpd-mail logs -f
 ```
 
-Takový unit není v `deploy/systemd/`, `doctor` ho nekontroluje a `upgrade`
-ho nerestartuje přes target, pokud nemá `PartOf=shipard-mail-router.target`.
+Kopie si ponechá `PartOf=shipard-mail-router.target` (stop a restart
+targetu, tedy i `upgrade`, ji zastaví a restartuje) a `WantedBy=` v sekci
+`[Install]` (`enable` ji přidá do `shipard-mail-router.target.wants/`, takže
+ji target spustí při bootu i při `systemctl start`). Zastavení nebo pád
+jednoho workera ostatní služby nezastaví. Takový unit není
+v `deploy/systemd/` a `doctor` ho nekontroluje.
 
 Doporučená hranice pro uvažování o druhém workeru: trvalý `pending > 50`.
 
