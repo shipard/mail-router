@@ -6,6 +6,11 @@ waits for the queue lock (U9). The policy server keeps verdicts in memory
 failed write is logged as ``journal_write_failed`` and the batch dropped —
 it never changes or delays a verdict.
 
+A second table, ``eod_records``, keeps the policy request of the
+END-OF-MESSAGE stage (#208 D19, U37): by then Postfix has the queue ID even
+for a message with a single recipient, and the shared ``instance`` carries it
+over to the RCPT verdicts of the same transaction.
+
 No subject and no message content are stored (U10).
 """
 
@@ -53,6 +58,22 @@ MIGRATIONS: list[Migration] = [
         "CREATE INDEX IF NOT EXISTS idx_verdicts_client ON rcpt_verdicts(client_address)",
         "CREATE INDEX IF NOT EXISTS idx_verdicts_instance ON rcpt_verdicts(instance)",
     ),
+    # 2: END-OF-MESSAGE stage of the policy server (#208 U37).
+    (
+        """
+        CREATE TABLE IF NOT EXISTS eod_records (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts              TIMESTAMP NOT NULL,
+            instance        TEXT,
+            queue_id        TEXT,
+            recipient_count INTEGER,
+            size            INTEGER
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_eod_ts ON eod_records(ts)",
+        "CREATE INDEX IF NOT EXISTS idx_eod_instance ON eod_records(instance)",
+        "CREATE INDEX IF NOT EXISTS idx_eod_queue_id ON eod_records(queue_id)",
+    ),
 ]
 
 SCHEMA_VERSION = len(MIGRATIONS)
@@ -82,11 +103,31 @@ class VerdictRecord:
     reason: str | None
 
 
-_COLUMNS = [f.name for f in fields(VerdictRecord)]
-_INSERT = (
-    f"INSERT INTO rcpt_verdicts ({', '.join(_COLUMNS)}) "
-    f"VALUES ({', '.join('?' * len(_COLUMNS))})"
-)
+@dataclass(frozen=True)
+class EodRecord:
+    """One row of ``eod_records`` (U37): the END-OF-MESSAGE request of one
+    SMTP transaction. Field order = column order."""
+
+    ts: str
+    instance: str | None
+    queue_id: str | None
+    recipient_count: int | None
+    size: int | None
+
+
+JournalRecord = VerdictRecord | EodRecord
+
+
+def _insert(table: str, record_type: type) -> str:
+    columns = [f.name for f in fields(record_type)]
+    return (f"INSERT INTO {table} ({', '.join(columns)}) "
+            f"VALUES ({', '.join('?' * len(columns))})")
+
+
+_INSERTS: dict[type, str] = {
+    VerdictRecord: _insert("rcpt_verdicts", VerdictRecord),
+    EodRecord: _insert("eod_records", EodRecord),
+}
 
 
 class Journal:
@@ -109,21 +150,30 @@ class Journal:
     def close(self) -> None:
         self._conn.close()
 
-    def write(self, records: Sequence[VerdictRecord]) -> None:
+    def write(self, records: Sequence[JournalRecord]) -> None:
+        """One transaction for the whole batch, whatever the record types."""
         if not records:
             return
+        by_type: dict[type, list[tuple]] = {}
+        for r in records:
+            by_type.setdefault(type(r), []).append(astuple(r))
         self._conn.execute("BEGIN IMMEDIATE")
         try:
-            self._conn.executemany(_INSERT, [astuple(r) for r in records])
+            for record_type, rows in by_type.items():
+                self._conn.executemany(_INSERTS[record_type], rows)
             self._conn.execute("COMMIT")
         except BaseException:
             self._conn.execute("ROLLBACK")
             raise
 
-    def prune(self, retention_days: int, *, now: datetime | None = None) -> int:
+    def prune(self, retention_days: int, *, now: datetime | None = None) -> dict[str, int]:
         cutoff = utc_ts((now or datetime.now(UTC)) - timedelta(days=retention_days))
-        cur = self._conn.execute("DELETE FROM rcpt_verdicts WHERE ts < ?", (cutoff,))
-        return cur.rowcount or 0
+        counts = {}
+        for key, table in (("verdicts_deleted", "rcpt_verdicts"),
+                           ("eod_records_deleted", "eod_records")):
+            cur = self._conn.execute(f"DELETE FROM {table} WHERE ts < ?", (cutoff,))
+            counts[key] = cur.rowcount or 0
+        return counts
 
 
 @dataclass
@@ -152,12 +202,12 @@ class JournalBuffer:
     stats: _Stats = field(default_factory=_Stats)
 
     def __post_init__(self) -> None:
-        self._pending: deque[VerdictRecord] = deque()
+        self._pending: deque[JournalRecord] = deque()
         self._wakeup = asyncio.Event()
         self._journal: Journal | None = None
         self._write_lock = threading.Lock()
 
-    def record(self, rec: VerdictRecord) -> None:
+    def record(self, rec: JournalRecord) -> None:
         if len(self._pending) >= self.max_pending:
             self._pending.popleft()
             self.stats.dropped += 1
@@ -207,7 +257,7 @@ class JournalBuffer:
         else:
             self.stats.written += len(batch)
 
-    def _write(self, batch: Iterable[VerdictRecord]) -> None:
+    def _write(self, batch: Iterable[JournalRecord]) -> None:
         records = list(batch)
         with self._write_lock:
             if self._journal is None:

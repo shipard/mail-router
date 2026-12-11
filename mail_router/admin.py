@@ -548,7 +548,7 @@ def cmd_prune(args: argparse.Namespace) -> int:
         queue.close()
     journal = Journal(config.journal.db)
     try:
-        counts["verdicts_deleted"] = journal.prune(retention_days)
+        counts.update(journal.prune(retention_days))
     finally:
         journal.close()
     log.info("queue_pruned", extra={
@@ -561,6 +561,8 @@ def cmd_prune(args: argparse.Namespace) -> int:
           f"(delivered more than {retention_days} days ago)")
     print(f"attempts deleted {counts['attempts_deleted']:>6}")
     print(f"verdicts deleted {counts['verdicts_deleted']:>6}  "
+          f"(older than {retention_days} days)")
+    print(f"DATA records del {counts['eod_records_deleted']:>6}  "
           f"(older than {retention_days} days)")
     return 0
 

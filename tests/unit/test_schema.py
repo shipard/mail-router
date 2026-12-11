@@ -62,6 +62,14 @@ def _columns(path: Path, table: str) -> set[str]:
         conn.close()
 
 
+def _tables(path: Path) -> set[str]:
+    conn = sqlite3.connect(path)
+    try:
+        return {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    finally:
+        conn.close()
+
+
 def _version(path: Path) -> int:
     conn = sqlite3.connect(path)
     try:
@@ -155,9 +163,59 @@ def test_newer_database_is_refused(tmp_path: Path):
 def test_journal_created_and_versioned(tmp_path: Path):
     path = tmp_path / "journal.db"
     Journal(path).close()
-    assert _version(path) == journal.SCHEMA_VERSION == 1
+    assert _version(path) == journal.SCHEMA_VERSION == 2
     assert {"ts", "instance", "queue_id", "client_address", "verdict",
             "reason"} <= _columns(path, "rcpt_verdicts")
+    assert _columns(path, "eod_records") == {
+        "id", "ts", "instance", "queue_id", "recipient_count", "size"}
+
+
+def test_journal_v1_is_migrated_with_verdicts_kept(tmp_path: Path):
+    """journal.db of #208 etapa 2 (version 1) gets eod_records (U37)."""
+    path = tmp_path / "journal.db"
+    conn = sqlite3.connect(path)
+    conn.isolation_level = None
+    conn.execute("BEGIN")
+    for statement in journal.MIGRATIONS[0]:
+        conn.execute(statement)
+    conn.execute(
+        "INSERT INTO rcpt_verdicts (ts, instance, recipient, verdict)"
+        " VALUES ('2026-12-01 10:00:00', 'i.1', 'firma-xyz@shipard.email', 'ok')")
+    conn.execute("PRAGMA user_version=1")
+    conn.execute("COMMIT")
+    conn.close()
+    assert "eod_records" not in _tables(path)
+
+    j = Journal(path)
+    try:
+        assert j.schema_version == 2
+        rows = j.conn.execute("SELECT instance, recipient, verdict FROM rcpt_verdicts").fetchall()
+        assert [tuple(r) for r in rows] == [("i.1", "firma-xyz@shipard.email", "ok")]
+        assert j.conn.execute("SELECT COUNT(*) FROM eod_records").fetchone()[0] == 0
+    finally:
+        j.close()
+    assert _version(path) == 2
+
+
+def test_journal_prune_covers_eod_records(tmp_path: Path):
+    from datetime import UTC, datetime
+
+    from mail_router.journal import EodRecord, VerdictRecord
+
+    j = Journal(tmp_path / "journal.db")
+    try:
+        old, new = "2026-10-01 10:00:00", "2026-12-10 10:00:00"
+        j.write([
+            VerdictRecord(old, "i.1", None, None, None, None, None, "a@b.c", None, None,
+                          "ok", None),
+            EodRecord(old, "i.1", "4XyZ1q2w3e", 1, 100),
+            EodRecord(new, "i.2", "5AbC1q2w3e", 2, 200),
+        ])
+        counts = j.prune(30, now=datetime(2026, 12, 11, tzinfo=UTC))
+        assert counts == {"verdicts_deleted": 1, "eod_records_deleted": 1}
+        assert [r[0] for r in j.conn.execute("SELECT instance FROM eod_records")] == ["i.2"]
+    finally:
+        j.close()
 
 
 def test_inspect_never_creates_or_migrates(tmp_path: Path):

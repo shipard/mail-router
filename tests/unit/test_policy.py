@@ -252,3 +252,112 @@ async def test_journal_opened_at_start(tmp_path: Path):
     stop.set()
     await task
     buffer.close()
+
+
+EOM_REQUEST = (
+    "request=smtpd_access_policy\nprotocol_state=END-OF-MESSAGE\ninstance=1a2b.3c4d.1\n"
+    "queue_id=4XyZ1q2w3e\nclient_address=192.0.2.10\nsender=alice@example.org\n"
+    "recipient={rcpt}\nrecipient_count={count}\nsize=2048\n\n"
+)
+
+
+async def _ask_raw(sock: Path, requests: list[str]) -> list[bytes]:
+    reader, writer = await asyncio.open_unix_connection(str(sock))
+    answers = []
+    for req in requests:
+        writer.write(req.encode())
+        await writer.drain()
+        answers.append(await reader.readline())
+        await reader.readline()
+    writer.close()
+    await writer.wait_closed()
+    return answers
+
+
+async def _run_raw(tmp_path, lookup, buffer, requests):
+    sock = tmp_path / "policy.sock"
+    server = PolicyServer(socket_path=sock, lookup=lookup, journal=buffer)
+    stop = asyncio.Event()
+    await server.start()
+    flush = asyncio.create_task(buffer.run(stop))
+    try:
+        return await _ask_raw(sock, requests)
+    finally:
+        stop.set()
+        await asyncio.wait_for(flush, timeout=5)
+        await server.stop()
+        buffer.close()
+
+
+@pytest.mark.asyncio
+async def test_end_of_message_is_dunno_and_journaled(tmp_path: Path, lookup: LookupTable):
+    db = tmp_path / "journal.db"
+    buffer = JournalBuffer(open_journal=lambda: Journal(db))
+    answers = await _run_raw(tmp_path, lookup, buffer, [
+        REQUEST.format(rcpt="firma-xyz@shipard.email", qid=""),
+        # Multiple recipients: Postfix leaves `recipient` empty here — an empty
+        # recipient in the RCPT stage would be a reject, never at END-OF-MESSAGE.
+        EOM_REQUEST.format(rcpt="", count=2),
+        EOM_REQUEST.format(rcpt="neznamy@jinde.example", count=1),
+    ])
+    assert answers == [b"action=OK\n", b"action=DUNNO\n", b"action=DUNNO\n"]
+
+    conn = sqlite3.connect(db)
+    conn.row_factory = sqlite3.Row
+    verdicts = conn.execute("SELECT COUNT(*) FROM rcpt_verdicts").fetchone()[0]
+    rows = conn.execute("SELECT * FROM eod_records ORDER BY id").fetchall()
+    conn.close()
+    assert verdicts == 1  # END-OF-MESSAGE never becomes a verdict
+    assert [(r["instance"], r["queue_id"], r["recipient_count"], r["size"]) for r in rows] == [
+        ("1a2b.3c4d.1", "4XyZ1q2w3e", 2, 2048),
+        ("1a2b.3c4d.1", "4XyZ1q2w3e", 1, 2048),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_other_stages_are_dunno_and_not_journaled(tmp_path: Path, lookup: LookupTable):
+    db = tmp_path / "journal.db"
+    buffer = JournalBuffer(open_journal=lambda: Journal(db))
+    answers = await _run_raw(tmp_path, lookup, buffer, [
+        "request=smtpd_access_policy\nprotocol_state=DATA\nrecipient=\n\n",
+        "request=smtpd_access_policy\nprotocol_state=VRFY\nrecipient=x@y\n\n",
+    ])
+    assert answers == [b"action=DUNNO\n", b"action=DUNNO\n"]
+    conn = sqlite3.connect(db)
+    assert conn.execute("SELECT COUNT(*) FROM eod_records").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM rcpt_verdicts").fetchone()[0] == 0
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_end_of_message_dunno_when_journal_fails(tmp_path, lookup, caplog):
+    def broken() -> Journal:
+        raise sqlite3.OperationalError("unable to open database file")
+
+    buffer = JournalBuffer(open_journal=broken)
+    answers = await _run_raw(tmp_path, lookup, buffer, [
+        EOM_REQUEST.format(rcpt="firma-xyz@shipard.email", count=1),
+    ] * 3)
+    assert answers == [b"action=DUNNO\n"] * 3
+    failed = [r for r in caplog.records if r.msg == "journal_write_failed"]
+    assert [r.dropped for r in failed] == [0, 3]
+
+
+@pytest.mark.asyncio
+async def test_end_of_message_dunno_when_recording_raises(tmp_path, lookup, caplog):
+    class Exploding:
+        def record(self, rec) -> None:
+            raise RuntimeError("buffer broken")
+
+    sock = tmp_path / "policy.sock"
+    server = PolicyServer(socket_path=sock, lookup=lookup, journal=Exploding())
+    await server.start()
+    try:
+        answers = await _ask_raw(sock, [
+            EOM_REQUEST.format(rcpt="", count=2),
+            "request=smtpd_access_policy\nprotocol_state=END-OF-MESSAGE\nsize=abc\n\n",
+        ])
+    finally:
+        await server.stop()
+    assert answers == [b"action=DUNNO\n", b"action=DUNNO\n"]
+    assert [r.msg for r in caplog.records].count("journal_write_failed") == 2

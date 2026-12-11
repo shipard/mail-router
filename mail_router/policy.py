@@ -9,13 +9,17 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .address import parse_recipient
-from .journal import JournalBuffer, VerdictRecord, utc_ts
+from .journal import EodRecord, JournalBuffer, VerdictRecord, utc_ts
 from .lookup import LookupTable
 
 log = logging.getLogger(__name__)
 
 REJECT_UNKNOWN = "REJECT 550 5.1.1 Unknown recipient"
 DEFER_ERROR = "DEFER_IF_PERMIT Mail router policy error"
+
+#: The only answer outside the RCPT stage (#208 D19, U37): the router decides
+#: about recipients only, never about a whole message.
+DUNNO = "DUNNO"
 
 
 @dataclass(frozen=True)
@@ -44,6 +48,10 @@ class PolicyServer:
     Protocol: https://www.postfix.org/SMTPD_POLICY_README.html
     Each request is a block of key=value lines terminated by an empty line.
     Reply is `action=<verdict>` + empty line. Connections are persistent.
+
+    Only ``protocol_state=RCPT`` gets a verdict. Every other stage gets
+    ``DUNNO`` whatever happens; END-OF-MESSAGE (``smtpd_end_of_data_restrictions``)
+    is journaled to pair the transaction with its Postfix queue ID (U37).
     """
 
     def __init__(
@@ -91,6 +99,12 @@ class PolicyServer:
                 attrs = await _read_request(reader)
                 if attrs is None:
                     break
+                state = (attrs.get("protocol_state") or "RCPT").upper()
+                if state != "RCPT":
+                    writer.write(f"action={DUNNO}\n\n".encode())
+                    await writer.drain()
+                    self._after_stage(state, attrs)
+                    continue
                 try:
                     verdict = self._evaluate(attrs)
                 except Exception:  # noqa: BLE001
@@ -136,6 +150,41 @@ class PolicyServer:
         except Exception as exc:  # noqa: BLE001
             log.error("journal_write_failed",
                       extra={"dropped": 1, "err": f"{type(exc).__name__}: {exc}"})
+
+
+    def _after_stage(self, state: str, attrs: dict[str, str]) -> None:
+        """Journal a non-RCPT request that was already answered DUNNO.
+        Like :meth:`_after_verdict`, nothing here may raise."""
+        try:
+            if state != "END-OF-MESSAGE":
+                return
+            rec = _eod_record(attrs)
+            log.debug("policy_end_of_message", extra={
+                "instance": rec.instance, "queue_id": rec.queue_id,
+                "recipient_count": rec.recipient_count, "size": rec.size,
+            })
+            if self._journal is not None:
+                self._journal.record(rec)
+        except Exception as exc:  # noqa: BLE001
+            log.error("journal_write_failed",
+                      extra={"dropped": 1, "err": f"{type(exc).__name__}: {exc}"})
+
+
+def _int_or_none(value: str | None) -> int | None:
+    try:
+        return int(value) if value else None
+    except ValueError:
+        return None
+
+
+def _eod_record(attrs: dict[str, str]) -> EodRecord:
+    return EodRecord(
+        ts=utc_ts(),
+        instance=attrs.get("instance") or None,
+        queue_id=attrs.get("queue_id") or None,
+        recipient_count=_int_or_none(attrs.get("recipient_count")),
+        size=_int_or_none(attrs.get("size")),
+    )
 
 
 def _record(attrs: dict[str, str], verdict: Verdict) -> VerdictRecord:
