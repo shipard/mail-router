@@ -16,15 +16,13 @@ navazují.
 
 ## Stav
 
-Celkem 2 tasků: **naplánováno** 1 · **hotovo** 1.
+Celkem 2 tasků: **hotovo** 2.
 
 Zdroj pravdy je řádek `**Stav:**` v hlavičce každého tasku; tato
 tabulka je generovaná (`scripts/tasks-index.py`). Hotové tasky se
 nevypisují — níže je jen to, co není dokončené.
 
-| Task | Stav | Poznámka |
-|------|------|----------|
-| `standard-compliance.md` | naplánováno | etapa 1 z #208 D8 |
+Všechny tasky jsou hotové.
 
 <!-- STAV:END -->
 

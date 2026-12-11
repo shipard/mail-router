@@ -134,7 +134,8 @@ na čistém kontejneru Ubuntu 24.04, nikdy na stroji s reálnou poštou.
 
 `tasks/` — pořadí etap podle #208 D8:
 
-1. `tasks/standard-compliance.md` — soulad se standardem a CLI `shpd-mail`
+1. ~~`tasks/standard-compliance.md` — soulad se standardem a CLI `shpd-mail`~~
+   (hotovo; zbývá převod testovací instance podle `deploy/README.md` §8)
 2. deník příjmu, `trace`, verby fronty (D3)
 3. telemetrie do hostingu (D4)
 4. nasazení s doménou `shpd.cz` a antispam (D7)

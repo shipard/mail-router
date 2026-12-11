@@ -1,13 +1,17 @@
 #!/bin/bash
 # Send a test email via the local Postfix and inspect the queue.
-# Usage: deploy/test-mail.sh <recipient>
+# Usage: deploy/test-mail.sh [<recipient> [<sender>]]
+#
+# Only against a data source of class `free` on a development server —
+# delivery writes into the data source. The sender must be a valid
+# address with a TLD: shpd answers 422 (dead letter) for user@hostname.
 #
 # Requires `swaks` (apt install swaks).
 
 set -euo pipefail
 
 RECIPIENT="${1:-firma-xyz@shipard.email}"
-SENDER="${2:-$(whoami)@$(hostname -f)}"
+SENDER="${2:-mail-router-test@example.com}"
 
 if ! command -v swaks >/dev/null; then
     echo "swaks not installed — apt install swaks" >&2

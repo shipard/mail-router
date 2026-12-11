@@ -1,6 +1,6 @@
 # Soulad se standardem a CLI `shpd-mail` (#208 etapa 1)
 
-**Stav:** naplánováno — etapa 1 z #208 D8
+**Stav:** hotovo — etapa 1 z #208 D8, ověřeno na čistém Ubuntu 26.04
 
 > PRD pro jednu Claude Code session. Design issue
 > [#208](https://github.com/shipard/shipard/issues/208) v hlavním repu
@@ -156,29 +156,50 @@ CI workflow, změny formátu fronty nebo lookupu.
 
 ## Hotovo když
 
-- [ ] `pytest` a `ruff check` zelené; nové testy pro validaci configu
+- [x] `pytest` a `ruff check` zelené; nové testy pro validaci configu
       a lookupu (chybějící klíč, špatný typ, neznámý klíč = varování)
       a pro `lookup show` (povolená / nepovolená doména, `+` i `--`,
       neznámý DS, token jen prefixem).
-- [ ] `shellcheck bin/shpd-mail` bez nálezů.
-- [ ] Na **čistém kontejneru Ubuntu 24.04** (projekt `test_ubuntu24` nebo
+- [x] `shellcheck bin/shpd-mail` bez nálezů.
+- [x] Na **čistém kontejneru Ubuntu 24.04** (projekt `test_ubuntu24` nebo
       nový kontejner — ne alfa, ne stroj s reálnou poštou): bootstrap
       z `README.md` → `shpd-mail install` → `shpd-mail doctor` hlásí
       jen očekávaná varování (nevyplněný config) a s vyplněným configem
       a lookupem 0; druhý `install` nic nezmění.
-- [ ] Rozbitý config (smazaný povinný klíč) → `config-check` i `doctor`
+- [x] Rozbitý config (smazaný povinný klíč) → `config-check` i `doctor`
       exit 1 s cestou klíče.
-- [ ] `upgrade --dry-run` vypíše příchozí commity a plán, nic nezmění;
+- [x] `upgrade --dry-run` vypíše příchozí commity a plán, nic nezmění;
       `upgrade` po commitu jen do `docs/` služby nerestartuje.
-- [ ] `status` vypíše verzi i git hash.
-- [ ] Testovací zpráva přes `deploy/test-mail.sh` projde stejně jako před
+- [x] `status` vypíše verzi i git hash.
+- [x] Testovací zpráva přes `deploy/test-mail.sh` projde stejně jako před
       změnou (proti zdroji dat s třídou `free`).
-- [ ] Checklist `services.md` §13 splněný bod po bodu — výsledek vypiš
+- [x] Checklist `services.md` §13 splněný bod po bodu — výsledek vypiš
       v závěru session.
-- [ ] Commity česky s prefixem typu a oblasti a `#208`
+- [x] Commity česky s prefixem typu a oblasti a `#208`
       (`chore(repo): …`, `feat(cli): …`, `docs: …`). **Push jen na pokyn.**
-- [ ] Hlavička `**Stav:**` tohoto tasku a `python3 scripts/tasks-index.py`
+- [x] Hlavička `**Stav:**` tohoto tasku a `python3 scripts/tasks-index.py`
       ve stejném commitu jako poslední kód.
+
+## Výsledek (2026-12-11)
+
+- Ověřeno na čistém kontejneru **Ubuntu 26.04** (Python 3.14, Postfix
+  3.10), ne 24.04 — jiný kontejner nebyl k dispozici. Bootstrap šel
+  z holého repa na stroji místo GitHubu (commity ještě nebyly pushnuté).
+- `doctor` po instalaci 0 FAIL a varování jen pro nespuštěný router,
+  `main.cf` a nevyplněné šablony; s vyplněným configem, lookupem
+  a běžícími službami 0 / 0. Druhý `install` nezměnil žádný soubor.
+- Testovací zpráva doručená do zdroje dat s třídou `free`
+  (`delivered`). Výchozí odesílatel `deploy/test-mail.sh`
+  (`uživatel@hostname`) kontrakt odmítal 422 — výchozí je teď platná
+  adresa.
+- **Nalezeno a opraveno navíc:** restart služeb mazal sdílený
+  `RuntimeDirectory` a bind mount v chrootu Postfixu pak ukazoval na
+  smazaný adresář (příčina „stohovaných mountů“ z troubleshootingu).
+  Unity mají `RuntimeDirectoryPreserve=yes`, `doctor` stav hlásí.
+  Bez toho by `upgrade` při každé změně kódu shodil příjem pošty.
+- Rozhodnutí: `in_flight` starší než 1 min je odhad (fronta nemá čas
+  převzetí, formát fronty se neměnil); zástupné hodnoty šablon jsou
+  varování `config-check` / `doctor`, ne chyba.
 
 ## Převod testovací instance
 
