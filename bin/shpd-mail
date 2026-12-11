@@ -341,18 +341,47 @@ EOF
 EOF
 }
 
+# upgrade_plan <from> <to> <full> — which steps the diff needs; sets UP_*.
+# Called before the pull (for the printed plan) and again by the pulled
+# script after it, so a new version decides its own steps.
+upgrade_plan() {
+    local changed full=$3
+    changed="$(git_src diff --name-only "$1" "$2")"
+    UP_PKGS=$full UP_DEPS=$full UP_CODE=$full UP_UNITS=$full UP_RESTART=0
+    grep -qx 'deploy/packages.txt' <<<"$changed" && UP_PKGS=1
+    grep -qx 'pyproject.toml' <<<"$changed" && UP_DEPS=1
+    grep -q '^mail_router/' <<<"$changed" && UP_CODE=1
+    grep -q '^deploy/systemd/' <<<"$changed" && UP_UNITS=1
+    [[ $UP_DEPS -eq 1 || $UP_CODE -eq 1 || $UP_UNITS -eq 1 ]] && UP_RESTART=1
+    return 0
+}
+
+plan_line() {
+    if [[ $1 -eq 1 ]]; then info "[run]  $2"; else info "[skip] $2"; fi
+}
+
 cmd_upgrade() {
     need_root upgrade
     need_canonical_src upgrade
-    local dry_run=0 full=0
+    local dry_run=0 full=0 post_old=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --dry-run) dry_run=1 ;;
             --full) full=1 ;;
+            # Internal: the pre-pull script hands over to the pulled one.
+            --post-pull)
+                [[ $# -ge 2 ]] || die "upgrade: --post-pull needs the old commit"
+                post_old="$2"
+                shift
+                ;;
             *) die "upgrade: unknown option $1" ;;
         esac
         shift
     done
+    if [[ -n "$post_old" ]]; then
+        upgrade_after_pull "$post_old" "$full"
+        return
+    fi
 
     step "pre-flight"
     local branch dirty
@@ -369,7 +398,7 @@ cmd_upgrade() {
 
     step "git fetch"
     git_src fetch --quiet
-    local old new count ahead
+    local old count ahead
     old="$(git_src rev-parse --short HEAD)"
     count="$(git_src rev-list --count 'HEAD..@{upstream}')"
     ahead="$(git_src rev-list --count '@{upstream}..HEAD')"
@@ -382,29 +411,18 @@ cmd_upgrade() {
     info "incoming commits: $count"
     git_src log --oneline --no-decorate 'HEAD..@{upstream}' | sed 's/^/      /'
 
-    local changed do_pkgs=$full do_deps=$full do_code=$full do_units=$full
-    changed="$(git_src diff --name-only 'HEAD' '@{upstream}')"
-    grep -qx 'deploy/packages.txt' <<<"$changed" && do_pkgs=1
-    grep -qx 'pyproject.toml' <<<"$changed" && do_deps=1
-    grep -q '^mail_router/' <<<"$changed" && do_code=1
-    grep -q '^deploy/systemd/' <<<"$changed" && do_units=1
-    local do_restart=0
-    [[ $do_deps -eq 1 || $do_code -eq 1 || $do_units -eq 1 ]] && do_restart=1
-
-    plan_line() {
-        if [[ $1 -eq 1 ]]; then info "[run]  $2"; else info "[skip] $2"; fi
-    }
+    upgrade_plan HEAD '@{upstream}' "$full"
     step "plan"
     plan_line 1 "git pull --ff-only"
-    plan_line "$do_pkgs" "install missing OS packages (deploy/packages.txt)"
-    if [[ $do_deps -eq 1 ]]; then
+    plan_line "$UP_PKGS" "install missing OS packages (deploy/packages.txt)"
+    if [[ $UP_DEPS -eq 1 ]]; then
         plan_line 1 "pip install with dependencies (pyproject.toml)"
     else
-        plan_line "$do_code" "pip install --no-deps (mail_router/)"
+        plan_line "$UP_CODE" "pip install --no-deps (mail_router/)"
     fi
-    plan_line "$do_code" "migrate queue.db / journal.db schema (only adds, #208 U12)"
-    plan_line "$do_units" "refresh systemd units + daemon-reload (deploy/systemd/)"
-    plan_line "$do_restart" "systemctl restart $TARGET (timers: daemon-reload only)"
+    plan_line "$UP_CODE" "migrate queue.db / journal.db schema (only adds, #208 U12)"
+    plan_line "$UP_UNITS" "refresh systemd units + daemon-reload (deploy/systemd/)"
+    plan_line "$UP_RESTART" "systemctl restart $TARGET (timers: daemon-reload only)"
     plan_line 1 "write $REVISION_FILE"
     plan_line 1 "status"
     if [[ $dry_run -eq 1 ]]; then
@@ -414,31 +432,47 @@ cmd_upgrade() {
 
     step "git pull"
     git_src pull --ff-only --quiet
+    # The rest runs in the pulled script: this process still holds the old
+    # function definitions, so steps added by the new version would only run
+    # on the next upgrade. exec reads the new file from the start.
+    local args=(upgrade --post-pull "$old")
+    [[ $full -eq 1 ]] && args+=(--full)
+    exec "$SRC_DIR/bin/shpd-mail" "${args[@]}"
+}
+
+# upgrade_after_pull <old commit> <full> — the steps after `git pull`, run by
+# the freshly pulled script (see cmd_upgrade).
+upgrade_after_pull() {
+    local old="$1" full="$2" new count
+    git_src rev-parse --quiet --verify "$old^{commit}" >/dev/null \
+        || die "upgrade --post-pull: unknown commit $old"
     new="$(git_src rev-parse --short HEAD)"
+    count="$(git_src rev-list --count "$old..HEAD")"
+    upgrade_plan "$old" HEAD "$full"
     write_revision
-    if [[ $do_pkgs -eq 1 ]]; then
+    if [[ $UP_PKGS -eq 1 ]]; then
         step "OS packages"
         install_packages
     fi
-    if [[ $do_deps -eq 1 ]]; then
+    if [[ $UP_DEPS -eq 1 ]]; then
         step "package (with dependencies)"
         pip_install deps
-    elif [[ $do_code -eq 1 ]]; then
+    elif [[ $UP_CODE -eq 1 ]]; then
         step "package"
         pip_install no-deps
     fi
-    if [[ $do_code -eq 1 || $do_deps -eq 1 ]]; then
+    if [[ $UP_CODE -eq 1 || $UP_DEPS -eq 1 ]]; then
         # Explicitly, before the restart, so that a failing migration shows
         # here and not as three units crash-looping. Running processes of the
         # old version keep working: a migration only adds columns and tables.
         step "database schema"
         admin schema-migrate | sed 's/^/    /'
     fi
-    if [[ $do_units -eq 1 ]]; then
+    if [[ $UP_UNITS -eq 1 ]]; then
         step "systemd units"
         install_units
     fi
-    if [[ $do_restart -eq 1 ]]; then
+    if [[ $UP_RESTART -eq 1 ]]; then
         step "restart"
         if systemctl is-active --quiet "$TARGET"; then
             systemctl restart "$TARGET"

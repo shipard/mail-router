@@ -185,11 +185,16 @@ kódu nebo unit (a jen když běží) → zápis commitu do
 služby nerestartuje. `--full` vynutí všechny kroky. `revision` zapíše
 i `upgrade` bez nových commitů („Already up to date“).
 
-**Upgrade na 0.3.0 (report do hostingu):** `upgrade` běží se starou
-verzí skriptu, kterou bash načetl před `git pull`. První upgrade proto
-ještě `revision` nezapíše a ve výpisu `status` chybí timer reportu.
-Spusť `sudo shpd-mail upgrade` ještě jednou — skončí „Already up to
-date“ a `revision` zapíše. Do té doby `status` bere commit z gitu.
+Kroky po `git pull` dělá už **nově stažená** verze skriptu: běžící
+`upgrade` ji po pullu spustí (`exec … upgrade --post-pull <starý commit>`,
+interní volba) a ta si plán znovu spočítá z diffu starý commit → nový.
+Krok, který nová verze přidá, proto proběhne hned při prvním upgradu.
+
+**Upgrade z verze před 0.3.1:** tam ještě po pullu pokračuje stará
+verze skriptu. Nové kroky (zápis `revision`, výpis timeru reportu ve
+`status`) proto proběhnou až při dalším běhu. Spusť `sudo shpd-mail
+upgrade` ještě jednou — skončí „Already up to date“ a `revision`
+zapíše. Do té doby `status` bere commit z gitu.
 
 `upgrade` nesahá na mounty ani na `/etc/shipard-mail-router/`. Nová
 volba configu se v šabloně objeví, ale do existujícího configu ji musí
