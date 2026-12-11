@@ -1,6 +1,99 @@
 # Antispam, antivir a správa Postfixu (#208 etapa 4)
 
-**Stav:** naplánováno — #208 D15–D22
+**Stav:** hotovo — 2026-12-11, #208 D15–D22, ověřeno na testovacím serveru
+
+> **Výsledek (2026-12-11).** Verze 0.4.0. Hotové: zápis z fáze DATA a
+> přesné párování v `trace`, historie rspamd v `trace`, konfigurace
+> rspamd v `deploy/rspamd/local.d/`, `shpd-mail postfix check|apply`,
+> služby antispamu v reportu, `status` a `doctor` a kontrola TLS a DNS.
+>
+> Verze na testovacím serveru (Ubuntu 26.04.1, balíky distribuce):
+> **rspamd 3.8.1** (`3.8.1-1.2ubuntu3`), Redis 8.0.5, unbound 1.24.2,
+> ClamAV 1.5.5, Postfix 3.10.6.
+>
+> Paměť (cgroup `MemoryCurrent` po minutách provozu, pár zpráv):
+>
+> | | s ClamAV | bez ClamAV |
+> |---|---|---|
+> | `clamd` | 960 MiB | — |
+> | `freshclam` | 165 MiB | — |
+> | `rspamd` | 101 MiB | 67 MiB |
+> | Redis, unbound, Postfix | 8 + 18 + 20 MiB | 9 + 18 + 13 MiB |
+> | celý stroj (`free`, used) | 1216 MB | 187 MB |
+>
+> Ověřeno na testovacím serveru (zprávy přes `swaks` z vývojového stroje,
+> tedy mimo `mynetworks`):
+> - `upgrade` z 0.3.1 doinstaloval balíky, nasadil konfiguraci rspamd,
+>   zapnul ClamAV a hook certbotu. `install` na existující instalaci
+>   a `postfix apply` proběhly a `doctor` skončil bez FAIL. Zůstala
+>   2 WARN: MX testovací domény neukazuje na testovací stroj a stroj nemá
+>   veřejnou adresu.
+> - GTUBE → `554 5.7.1 Gtube pattern`, EICAR → `554 5.7.1 clamav: virus
+>   found: "Eicar-Signature"`. `trace` u EICAR vypíše `reject, score 8.4
+>   / 15 virus: Eicar-Signature`. U GTUBE (rspamd ho do historie
+>   nezapisuje) odkáže na `--postfix`, který ukáže `milter-reject`.
+> - Čistá zpráva s podvrženými `X-Spam: No`, `X-Spamd-Result`
+>   a `X-Spamd-Bar` dorazila do zdroje dat (HTTP 201) jen s hlavičkami
+>   rspamd. `X-Spam: Yes` od skóre 6 bylo ověřeno při průzkumu
+>   s dočasně sníženým prahem a je ve zprávě jen jednou.
+> - Zpráva pro jednoho příjemce má v `trace` `link = queue_id`, ne odhad.
+> - Zastavený `clamd` (služba i socket): zpráva s přílohou prošla
+>   (`CLAM_VIRUS_FAIL`), report poslal `clamd: inactive` a `alerts-run`
+>   v hostingu vývojového serveru vytvořil nový nález
+>   `router_service_down`. Po startu `clamd` a dalším reportu se nález
+>   vyřešil. Druhý nález téhož checku existoval už dřív a s testem nesouvisí.
+> - Ruční `postconf -e` dvou spravovaných klíčů: `postfix check` ukázal
+>   rozdíl (exit 1, `doctor` 2× FAIL) a `apply` ho vrátil i se zálohou.
+> - `upgrade` na dočasné větvi se změněným `options.inc` soubor nasadil
+>   a rspamd restartoval. Po návratu na `stable` `doctor` hlásil rozdíl
+>   a `install` ho opravil.
+> - `antispam.antivirus: false` + `install`: `antivirus.conf` s `enabled =
+>   false`, ClamAV zastavený a vypnutý, `clamd` ani `freshclam` nejsou
+>   v reportu ani v `doctor`. Pak zpět na `true`.
+> - TLS kontrola `doctor` proti snakeoil certifikátu stroje: OK, pokrývá
+>   `myhostname`.
+>
+> Neproběhlo:
+> - Varování `postfix_domains_out_of_sync` z lookup-sync. Testovací server
+>   lookup-sync nemá nastavený, ověřují to jen unit testy.
+> - Vydání certifikátu certbotem a běh deploy hooku: stroj není dosažitelný
+>   zvenku. Použil jsem snakeoil.
+> - Vrácení zálohy po neúspěšném `postfix check` jen v unit testech, na
+>   serveru jsem `main.cf` záměrně nerozbíjel.
+> - Detail zdroje dat v UI jsem neotevřel. Doručení potvrdila odpověď
+>   201 s id zprávy.
+>
+> Odchylky a doplnění zadání:
+> - **Historie rspamd 3.8 nemá queue ID** (ověřeno: řádek má
+>   `message-id`, `sender_smtp`, `rcpt_smtp`, `unix_time` a `size`, `qid`
+>   je jen v `/var/log/rspamd/rspamd.log`). `trace` zprávu hledá podle
+>   odesílatele, příjemce, času (±2 min) a velikosti. `size` z dotazu
+>   END-OF-MESSAGE se shoduje se `size` v historii, takže rozliší i tři
+>   zprávy z téže sekundy (na serveru je čas sám nerozlišil, oprava
+>   `2ae01a9`). Historie se čte až po 2 minutách (`ANTISPAM_AFTER`).
+> - Pořadí v Postfixu ověřené na serveru: `smtpd_end_of_data_restrictions`
+>   se vyhodnotí **před** verdiktem milteru. Zpráva odmítnutá antispamem
+>   proto zápis z fáze DATA má.
+> - Policy odpoví `DUNNO` na každý stav kromě RCPT, nejen na
+>   END-OF-MESSAGE. Zapisuje jen END-OF-MESSAGE.
+> - `milter_headers` má `skip_local = false` a `skip_authenticated =
+>   false`. Bez toho by zpráva z `10.0.0.0/8` (rspamd `local_addrs`)
+>   hlavičky nedostala.
+> - Na Ubuntu startuje `clamav-daemon` socketem, a dokud se na něj nikdo
+>   nepřipojí, je `inactive`. Hosting by to hlásil jako výpadek.
+>   `install` proto zapíná přímo službu (`enable --now`). Při
+>   `antivirus: false` ClamAV zastaví a vypne (zadání to neříkalo, bez
+>   toho by na malém stroji paměť dál zabíral).
+> - Reverzní DNS se kontroluje jen pro **veřejné** A/AAAA adresy
+>   `myhostname`. Resolver vrací pro jméno stroje 127.0.1.1. Nová volba
+>   s veřejnou adresou není potřeba.
+> - `postfix.tls_cert` a `tls_key` jsou volitelné. Bez nich se TLS klíče
+>   nespravují a `doctor` dá WARN.
+> - Upozornění routeru jdou přes SMTP na `localhost:25`, takže
+>   `smtpd_milters` je **skenuje**. `non_smtpd_milters` prázdné se týká
+>   jen lokálního `sendmail`.
+> - `deploy/postfix/main.cf.example` zanikl a tabulka klíčů je
+>   v `deploy/README.md` → Postfix.
 
 > PRD pro jednu Claude Code session. Design issue
 > [#208](https://github.com/shipard/shipard/issues/208) v hlavním repu,
@@ -187,7 +280,7 @@ Navazují na #208 D15–D22 a U1–U29.
 
 ## Hotovo když
 
-- [ ] `pytest`, `ruff check` a `shellcheck` zelené. Nové testy:
+- [x] `pytest`, `ruff check` a `shellcheck` zelené. Nové testy:
       - policy u END-OF-MESSAGE vždy `DUNNO` včetně chyby deníku;
       - migrace;
       - `trace` páruje přesně zprávu pro jednoho příjemce;
@@ -199,7 +292,7 @@ Navazují na #208 D15–D22 a U1–U29.
       - `services()` s antivirem i bez něj;
       - kontrola certifikátu (platnost, jméno);
       - porovnání domén v `lookup-sync`.
-- [ ] Na testovacím serveru (Ubuntu 26.04, zdroj dat podle
+- [x] Na testovacím serveru (Ubuntu 26.04, zdroj dat podle
       `CLAUDE.local.md`) proběhla tato ověření:
       - `install` a `postfix apply` na existující instalaci a `doctor`
         bez chyb;
@@ -215,10 +308,10 @@ Navazují na #208 D15–D22 a U1–U29.
         ho vrátí;
       - `upgrade` s upravenou konfigurací rspamd v repu ji nasadí a
         rspamd restartuje.
-- [ ] Ve výsledku tasku je verze rspamd, spotřeba paměti s ClamAV
+- [x] Ve výsledku tasku je verze rspamd, spotřeba paměti s ClamAV
       a bez něj, a co z ověření neproběhlo.
-- [ ] Commity česky s prefixem typu a oblasti a `#208`. **Push jen na
+- [x] Commity česky s prefixem typu a oblasti a `#208`. **Push jen na
       pokyn.**
-- [ ] Hlavička `**Stav:**` tohoto tasku a
+- [x] Hlavička `**Stav:**` tohoto tasku a
       `python3 scripts/tasks-index.py` ve stejném commitu jako poslední
       kód.
