@@ -16,15 +16,13 @@ navazují.
 
 ## Stav
 
-Celkem 4 tasků: **naplánováno** 1 · **hotovo** 3.
+Celkem 4 tasků: **hotovo** 4.
 
 Zdroj pravdy je řádek `**Stav:**` v hlavičce každého tasku; tato
 tabulka je generovaná (`scripts/tasks-index.py`). Hotové tasky se
 nevypisují — níže je jen to, co není dokončené.
 
-| Task | Stav | Poznámka |
-|------|------|----------|
-| `systemd-target-wants.md` | naplánováno | nález z ověření etapy 2 |
+Všechny tasky jsou hotové.
 
 <!-- STAV:END -->
 

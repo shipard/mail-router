@@ -439,7 +439,7 @@ service_down_effect() {
     case "$1" in
         policy) echo "Postfix cannot get a verdict, senders get a temporary error (4xx)" ;;
         receiver) echo "Postfix keeps mail in its own queue and retries" ;;
-        worker) echo "mail is accepted and queued (pending), not delivered" ;;
+        worker) echo "mail is accepted and queued as pending, not delivered" ;;
     esac
 }
 
