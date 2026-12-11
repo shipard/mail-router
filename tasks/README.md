@@ -16,7 +16,7 @@ navazují.
 
 ## Stav
 
-Celkem 3 tasků: **naplánováno** 1 · **hotovo** 2.
+Celkem 3 tasků: **částečně** 1 · **hotovo** 2.
 
 Zdroj pravdy je řádek `**Stav:**` v hlavičce každého tasku; tato
 tabulka je generovaná (`scripts/tasks-index.py`). Hotové tasky se
@@ -24,7 +24,7 @@ nevypisují — níže je jen to, co není dokončené.
 
 | Task | Stav | Poznámka |
 |------|------|----------|
-| `receipt-journal.md` | naplánováno | etapa 2 z #208 D8 (D3) |
+| `receipt-journal.md` | částečně | kód, testy a dokumentace hotové; chybí ověření U13 a scénářů na čistém kontejneru Ubuntu 26.04 |
 
 <!-- STAV:END -->
 

@@ -1,6 +1,6 @@
 # Deník příjmu, `trace` a verby fronty (#208 etapa 2)
 
-**Stav:** naplánováno — etapa 2 z #208 D8 (D3)
+**Stav:** částečně — kód, testy a dokumentace hotové; chybí ověření U13 a scénářů na čistém kontejneru Ubuntu 26.04
 
 > PRD pro jednu Claude Code session. Design issue
 > [#208](https://github.com/shipard/shipard/issues/208) v hlavním repu,
@@ -160,7 +160,7 @@ doručení do starého systému (D6), webové UI (D5), změna kontraktu
 
 ## Hotovo když
 
-- [ ] `pytest`, `ruff check` a `shellcheck bin/shpd-mail` zelené; nové testy:
+- [x] `pytest`, `ruff check` a `shellcheck bin/shpd-mail` zelené; nové testy:
       migrace (bod 1), zápis verdiktu včetně odmítnutí s rozpoznaným
       i nerozpoznaným zdrojem dat, chyba zápisu deníku nezmění verdikt,
       historie pokusů (úspěch, retry, dead letter, restart workeru),
@@ -177,6 +177,37 @@ doručení do starého systému (D6), webové UI (D5), změna kontraktu
       přes `shpd-mail upgrade` proběhne bez ztráty zpráv; `doctor` ukáže
       verzi schématu.
 - [ ] U13 ověřené a popsané v `docs/architecture.md`.
-- [ ] Commity česky s prefixem typu a oblasti a `#208`. **Push jen na pokyn.**
+- [x] Commity česky s prefixem typu a oblasti a `#208`. **Push jen na pokyn.**
 - [ ] Hlavička `**Stav:**` tohoto tasku a `python3 scripts/tasks-index.py`
       ve stejném commitu jako poslední kód.
+
+## Průběh (2026-12-11)
+
+Hotovo v commitech `feat(queue)`, `feat(policy)`, `feat(cli)` a `docs`
+s `#208`; 159 testů, `ruff` a `shellcheck` čisté. Policy proces, zápis do
+`journal.db`, `trace` a auditní `queue_retried` ověřené na skutečných
+procesech lokálně (bez Postfixu).
+
+**Neověřeno:** kontejner Ubuntu 26.04 nebyl na vývojovém stroji
+k dispozici (rootless podman bez user namespaces). Zbývá:
+
+- U13 na Postfixu 3.10: prázdný `queue_id` u prvního RCPT, stejné
+  `instance` v transakci, formát `Received: … (Postfix) … id <QID>`
+  v `.eml`, který dostane receiver. Popis v `docs/architecture.md` je
+  zatím označený jako neověřený.
+- Scénáře z druhého bodu „Hotovo když“ a upgrade ze schématu verze 1
+  přes `shpd-mail upgrade` (bash části `trace --postfix`, `doctor`
+  a krok `schema-migrate` v `upgrade` jsou otestované jen shellcheckem).
+
+Rozhodnutí oproti zadání:
+
+- Verdikty ukládají navíc atribut `instance` (výpis po transakcích,
+  queue ID i pro prvního příjemce).
+- Dead letter bez volání API (zdroj dat mimo lookup, chyba parseru) nemá
+  řádek v `attempts`; důvod je v `dead_letter_reason`.
+- Event úklidu zůstává `queue_pruned` (stabilní název), přibyly počty.
+- `doctor` nemigruje (`schema-info` čte jen pro čtení); `upgrade` migruje
+  explicitně před restartem.
+- `queue_retried` / `queue_dropped` zapisuje CLI do journalu pod
+  `shipard-mail-router-admin` — `shpd-mail logs` je neukazuje.
+- Pokusy se mažou jen s řádkem fronty; dead letter si historii drží.
