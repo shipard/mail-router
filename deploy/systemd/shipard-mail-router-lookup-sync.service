@@ -18,3 +18,5 @@ PrivateTmp=yes
 # Atomic write happens in the lookup directory (temp + rename) —
 # /etc is read-only under ProtectSystem=strict, so whitelist it.
 ReadWritePaths=/etc/shipard-mail-router
+# lookup-sync.json (time of the last 200/304, #208 U25) is runtime state.
+ReadWritePaths=/var/lib/shipard-mail-router

@@ -10,6 +10,7 @@ import httpx
 
 from mail_router.config import Config, LookupSyncConfig
 from mail_router.lookup_sync import sync_once
+from mail_router.status import read_last_sync_ok
 
 VALID_PAYLOAD = {
     "hosts": ["shipard.email"],
@@ -181,3 +182,48 @@ def test_written_file_is_loadable_by_lookup_table(tmp_path: Path) -> None:
     resolved = table.resolve("a3f2-b8c1-d4e7-f9a0")
     assert resolved is not None
     assert resolved.api_url == "https://one.shpd.dev"
+
+
+# --- U25: time of the last successful check --------------------------------
+
+
+def _state(tmp_path: Path) -> dict:
+    return json.loads((tmp_path / "lookup-sync.json").read_text())
+
+
+def test_200_records_last_ok(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    sync_once(config, client=_client(lambda r: httpx.Response(200, json=VALID_PAYLOAD)))
+    last_ok = _state(tmp_path)["lastOkAt"]
+    assert last_ok.endswith("Z") and "T" in last_ok
+    assert read_last_sync_ok(config) == last_ok
+
+
+def test_304_records_last_ok(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.lookup_file.write_text('{"hosts": [], "data_sources": {}}')
+    sync_once(config, client=_client(lambda r: httpx.Response(304)))
+    assert _state(tmp_path)["lastOkAt"]
+
+
+def test_failure_does_not_record_last_ok(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    sync_once(config, client=_client(lambda r: httpx.Response(503)))
+    sync_once(config, client=_client(lambda r: httpx.Response(200, text="{broken")))
+    assert not (tmp_path / "lookup-sync.json").exists()
+    assert read_last_sync_ok(config) is None
+
+
+def test_state_write_failure_is_only_a_warning(tmp_path: Path, caplog) -> None:
+    config = _config(tmp_path)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    config.queue_db = state_dir / "q.db"
+    state_dir.chmod(0o500)  # read-only state directory (missing ReadWritePaths)
+    try:
+        code = sync_once(config, client=_client(lambda r: httpx.Response(200, json=VALID_PAYLOAD)))
+    finally:
+        state_dir.chmod(0o700)
+    assert code == 0
+    assert json.loads(config.lookup_file.read_text()) == VALID_PAYLOAD
+    assert "lookup_sync_state_write_failed" in caplog.text

@@ -17,6 +17,12 @@ Safety rules (the lookup file feeds the live mail path):
 
 The last seen ETag is persisted next to the lookup file
 (``{lookup_file}.etag``) so an unchanged lookup costs a 304 round trip.
+
+Every 200 that was written and every 304 records the time of the last
+successful check in the state directory (``lookup-sync.json`` next to
+``queue_db``, #208 U25) — the lookup mtime changes only with the content,
+so it cannot say whether the hosting still answers. The report and
+``status`` read it; a failed write is a warning, never a failed sync.
 """
 
 from __future__ import annotations
@@ -25,12 +31,14 @@ import json
 import logging
 import os
 import tempfile
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
 
 from .config import Config
 from .lookup import LookupInvalid, validate_lookup
+from .status import sync_state_path
 
 log = logging.getLogger("mail_router.lookup_sync")
 
@@ -62,6 +70,16 @@ def _write_atomic(target: Path, content: str, mode: int = _LOOKUP_FILE_MODE) -> 
     except OSError:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def _record_ok(config: Config) -> None:
+    """U25: time of the last 200/304. Failing here must not fail the sync."""
+    path = sync_state_path(config)
+    now = datetime.now(UTC).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        _write_atomic(path, json.dumps({"lastOkAt": now}) + "\n", mode=0o644)
+    except OSError as exc:
+        log.warning("lookup_sync_state_write_failed", extra={"path": str(path), "err": str(exc)})
 
 
 def sync_once(config: Config, *, client: httpx.Client | None = None) -> int:
@@ -98,6 +116,7 @@ def sync_once(config: Config, *, client: httpx.Client | None = None) -> int:
 
     if response.status_code == 304:
         log.info("lookup_sync_unchanged")
+        _record_ok(config)
         return 0
 
     if response.status_code != 200:
@@ -135,4 +154,5 @@ def sync_once(config: Config, *, client: httpx.Client | None = None) -> int:
         "ds_count": len(payload["data_sources"]),
         "etag": response.headers.get("ETag"),
     })
+    _record_ok(config)
     return 0
