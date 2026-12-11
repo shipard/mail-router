@@ -11,8 +11,9 @@ from pathlib import Path
 import pytest
 import yaml
 
+from mail_router import admin
 from mail_router.admin import main
-from mail_router.journal import Journal, VerdictRecord, utc_ts
+from mail_router.journal import EodRecord, Journal, VerdictRecord, utc_ts
 from mail_router.models import Attempt
 from mail_router.queue import Queue
 from mail_router.trace import classify, parse_since
@@ -39,6 +40,32 @@ def env(tmp_path: Path) -> dict:
         "alerts": {"enabled": False},
     }))
     return {"config": config, "queue": tmp_path / "queue.db", "journal": tmp_path / "journal.db"}
+
+
+class FakeHistory:
+    """rspamd history for trace (U38): rows, or None = controller down."""
+
+    def __init__(self, rows: list[dict] | None = None, error: str | None = None) -> None:
+        self._rows = rows
+        self.error = error
+        self.calls = 0
+
+    def rows(self) -> list[dict] | None:
+        self.calls += 1
+        return self._rows
+
+
+@pytest.fixture(autouse=True)
+def history(monkeypatch) -> FakeHistory:
+    fake = FakeHistory(rows=[])
+    monkeypatch.setattr(admin, "rspamd_history", lambda: fake)
+    return fake
+
+
+def eod(ts: datetime, qid: str | None, instance: str = "i1", count: int = 1,
+        size: int = 2048) -> EodRecord:
+    return EodRecord(ts=utc_ts(ts), instance=instance, queue_id=qid, recipient_count=count,
+                     size=size)
 
 
 def ago(**kw) -> datetime:
@@ -428,3 +455,126 @@ def test_report_print_sends_nothing(env, transaction, capsys):
     status = json.loads(_out(env, capsys, "status-data"))
     assert status["report_configured"] is False
     assert status["lookup"]["last_sync_ok_at"] is None
+
+
+# ---------------------------------------------------------------------------
+# exact pairing through END-OF-MESSAGE (U37) and the rspamd history (U38)
+# ---------------------------------------------------------------------------
+
+
+def test_trace_single_recipient_pairs_exactly_with_eod(env, capsys):
+    """One RCPT, no queue ID in the verdict — END-OF-MESSAGE of the same
+    instance has it: the link is exact, not an estimate."""
+    t = ago(minutes=3)
+    write_verdicts(env, verdict(t, "firma-xyz@shipard.email", instance="solo", queue_id=None),
+                   eod(t, "3FD86A362", instance="solo"))
+    q = Queue(env["queue"])
+    _enqueue(q, "firma-xyz@shipard.email", key="k", qid="3FD86A362",
+             received=t + timedelta(seconds=1))
+    q.close()
+    for query in ("firma-xyz@shipard.email", "3FD86A362", "<msg-1@example.org>"):
+        [tx] = trace_json(env, capsys, query)
+        [d] = tx["deliveries"]
+        assert d["link"] == "queue_id", query
+        assert tx["postfix_queue_id"] == "3FD86A362"
+        assert tx["data"]["size"] == 2048 and tx["data"]["recipient_count"] == 1
+    assert run(env, "trace", "firma-xyz@shipard.email") == 0
+    assert "estimate" not in capsys.readouterr().out
+
+
+def test_trace_eod_beats_a_closer_estimate(env, capsys):
+    """Two single-recipient messages with the same sender close in time:
+    END-OF-MESSAGE pairs each verdict with its own row."""
+    t = ago(minutes=3)
+    write_verdicts(
+        env,
+        verdict(t, "firma-xyz@shipard.email", instance="a"), eod(t, "AAAAAA1", instance="a"),
+        verdict(t + timedelta(seconds=5), "firma-xyz@shipard.email", instance="b"),
+        eod(t + timedelta(seconds=5), "BBBBBB2", instance="b"),
+    )
+    q = Queue(env["queue"])
+    _enqueue(q, "firma-xyz@shipard.email", key="kb", qid="BBBBBB2", received=t)
+    _enqueue(q, "firma-xyz@shipard.email", key="ka", qid="AAAAAA1",
+             received=t + timedelta(seconds=5))
+    q.close()
+    result = trace_json(env, capsys, "firma-xyz@shipard.email")
+    pairs = {tx["deliveries"][0]["verdict"]["instance"]:
+             (tx["deliveries"][0]["queue"]["postfix_queue_id"], tx["deliveries"][0]["link"])
+             for tx in result}
+    assert pairs == {"a": ("AAAAAA1", "queue_id"), "b": ("BBBBBB2", "queue_id")}
+
+
+def _refused(env, minutes: int = 10) -> datetime:
+    """Accepted RCPT and END-OF-MESSAGE, never in the queue."""
+    t = ago(minutes=minutes)
+    write_verdicts(env, verdict(t, "firma-xyz@shipard.email", instance="spam"),
+                   eod(t, "7C0FFEE01", instance="spam"))
+    return t
+
+
+def _history_row(t: datetime, action: str, symbols: dict, **extra) -> dict:
+    return {"unix_time": int(t.timestamp()) + 1, "sender_smtp": "alice@example.org",
+            "rcpt_smtp": ["firma-xyz@shipard.email"], "action": action, "score": 8.4,
+            "required_score": 15, "symbols": symbols, "subject": "secret", **extra}
+
+
+def test_trace_antispam_virus_from_history(env, capsys, history):
+    t = _refused(env)
+    history._rows = [
+        _history_row(t - timedelta(minutes=30), "no action", {}),
+        _history_row(t, "reject", {
+            "CLAM_VIRUS": {"score": 0, "options": ["Eicar-Signature"]},
+            "MIME_BAD_EXTENSION": {"score": 8, "options": ["com"]},
+        }, passthrough_module="clamav"),
+    ]
+    [tx] = trace_json(env, capsys, "7C0FFEE01")
+    assert tx["antispam"]["found"] is True
+    assert tx["antispam"]["scan"]["viruses"] == ["Eicar-Signature"]
+    assert run(env, "trace", "firma-xyz@shipard.email") == 0
+    out = capsys.readouterr().out
+    assert "antispam (rspamd): reject, score 8.4 / 15  virus: Eicar-Signature" in out
+    assert "refused during SMTP" in out
+    assert "secret" not in out
+
+
+def test_trace_antispam_spam_symbols(env, capsys, history):
+    t = _refused(env)
+    history._rows = [_history_row(t, "reject", {
+        "BAYES_SPAM": {"score": 5.1}, "R_SPF_FAIL": {"score": 1}, "MIME_GOOD": {"score": -0.1},
+        "RBL_X": {"score": 9},
+    })]
+    assert run(env, "trace", "firma-xyz@shipard.email") == 0
+    out = capsys.readouterr().out
+    assert "symbols: RBL_X(9) BAYES_SPAM(5.1) R_SPF_FAIL(1)" in out
+    assert "MIME_GOOD" not in out
+
+
+def test_trace_antispam_not_in_history(env, capsys, history):
+    _refused(env)
+    history._rows = []
+    assert run(env, "trace", "firma-xyz@shipard.email") == 0
+    out = capsys.readouterr().out
+    assert "it never reached the router — most likely refused by the antispam" in out
+    assert "trace --postfix" in out
+
+
+def test_trace_antispam_controller_down_is_not_an_error(env, capsys, history):
+    _refused(env)
+    history._rows, history.error = None, "ConnectError: refused"
+    assert run(env, "trace", "firma-xyz@shipard.email") == 0
+    out = capsys.readouterr().out
+    assert "(rspamd history unavailable: ConnectError: refused)" in out
+    assert "most likely refused by the antispam" in out
+
+
+def test_trace_antispam_not_asked_too_early_or_when_queued(env, capsys, history):
+    _refused(env, minutes=1)
+    assert trace_json(env, capsys, "firma-xyz@shipard.email")[0]["antispam"] is None
+    t = ago(minutes=10)
+    write_verdicts(env, verdict(t, "firma-xyz+faktury@shipard.email", instance="ok"),
+                   eod(t, "5AECAA260", instance="ok"))
+    q = Queue(env["queue"])
+    _enqueue(q, "firma-xyz+faktury@shipard.email", key="k", qid="5AECAA260", received=t)
+    q.close()
+    assert trace_json(env, capsys, "5AECAA260")[0]["antispam"] is None
+    assert history.calls == 0

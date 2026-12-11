@@ -9,11 +9,18 @@ Combines the two databases (#208 D3):
 
 A verdict and a queue row are linked by the Postfix queue ID (U13): the
 policy server gets it as ``queue_id`` from the second RCPT of a transaction
-on (the first one is asked before Postfix opens the queue file), the
-receiver reads it from the topmost ``Received:`` header. Verdicts of one SMTP
-transaction share the policy ``instance`` attribute, which carries the queue
-ID over to the first recipient. Without a queue ID a row is paired by
-sender, recipient and time (±2 min) and marked as an estimate.
+on (the first one is asked before Postfix opens the queue file) and in the
+END-OF-MESSAGE request (``eod_records``, #208 U37), the receiver reads it
+from the topmost ``Received:`` header. Requests of one SMTP transaction share
+the policy ``instance`` attribute, which carries the queue ID over to every
+recipient — also to the only one. Without a queue ID (journal written before
+U37) a row is paired by sender, recipient and time (±2 min) and marked as an
+estimate.
+
+A transaction that reached END-OF-MESSAGE but never the queue was refused
+after DATA — by the antispam milter in front of Postfix, as a rule. After
+:data:`ANTISPAM_AFTER` the rspamd history says why, if it still has the
+message (U38).
 """
 
 from __future__ import annotations
@@ -25,10 +32,14 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+from . import rspamd
 from .address import is_valid_ds_id
 from .journal import utc_ts
 
 PAIRING_WINDOW = timedelta(minutes=2)
+#: How long a transaction past END-OF-MESSAGE may lack a queue row before
+#: ``trace`` asks the rspamd history (LMTP delivery takes seconds).
+ANTISPAM_AFTER = timedelta(minutes=2)
 
 # Short IDs are upper-case hex; long IDs (enable_long_queue_ids) use
 # [0-9B-DF-HJ-NP-TV-Zb-df-hj-np-tv-z] — a mix of digits and both cases.
@@ -101,6 +112,11 @@ class Transaction:
     client_name: str | None = None
     postfix_queue_id: str | None = None
     deliveries: list[Delivery] = field(default_factory=list)
+    #: The END-OF-MESSAGE request (U37): ts, recipient_count, size.
+    data: dict[str, Any] | None = None
+    #: Set when the rspamd history was consulted (U38): ``found``, ``scan``
+    #: (:meth:`rspamd.Scan.as_dict`) and ``error`` (controller unreachable).
+    antispam: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -109,6 +125,8 @@ class Transaction:
             "client_address": self.client_address,
             "client_name": self.client_name,
             "postfix_queue_id": self.postfix_queue_id,
+            "data": self.data,
+            "antispam": self.antispam,
             "deliveries": [d.__dict__ for d in self.deliveries],
         }
 
@@ -202,8 +220,13 @@ def trace(
     *,
     since: datetime,
     limit: int = 20,
+    antispam: rspamd.HistorySource | None = None,
+    now: datetime | None = None,
 ) -> list[Transaction]:
-    """Transactions matching ``query`` since ``since``, newest first."""
+    """Transactions matching ``query`` since ``since``, newest first.
+
+    ``antispam`` is the rspamd history (U38); ``None`` skips it."""
+    now = now or datetime.now(UTC)
     since_ts = utc_ts(since)
     kinds = classify(query)
     # Keep the candidate sets bounded; transactions are cut to ``limit`` below.
@@ -229,18 +252,39 @@ def trace(
                 rows[r["id"]] = r
 
     # Whole SMTP transactions: all verdicts of the matched instances and the
-    # verdicts of matched queue rows (by queue ID).
+    # verdicts of matched queue rows (by queue ID, directly or through the
+    # END-OF-MESSAGE record of their transaction).
     qids = {r["postfix_queue_id"] for r in rows.values() if r["postfix_queue_id"]}
+    if "queue_id" in kinds:
+        qids.add(query.strip())
+    instances = {v["instance"] for v in verdicts.values() if v["instance"]}
     for qid in qids:
         for r in journal_conn.execute("SELECT * FROM rcpt_verdicts WHERE queue_id=?", (qid,)):
             verdicts[r["id"]] = r
-    instances = {v["instance"] for v in verdicts.values() if v["instance"]}
+            if r["instance"]:
+                instances.add(r["instance"])
+        for r in journal_conn.execute(
+            "SELECT instance FROM eod_records WHERE queue_id=? AND instance IS NOT NULL", (qid,)
+        ):
+            instances.add(r["instance"])
     for inst in instances:
         for r in journal_conn.execute("SELECT * FROM rcpt_verdicts WHERE instance=?", (inst,)):
             verdicts[r["id"]] = r
 
-    # Queue ID per instance (the first RCPT has none, later ones do).
-    instance_qid: dict[str, str] = {}
+    # END-OF-MESSAGE per instance (U37); its queue ID covers every recipient.
+    eod: dict[str, sqlite3.Row] = {}
+    for inst in {v["instance"] for v in verdicts.values() if v["instance"]}:
+        r = journal_conn.execute(
+            "SELECT * FROM eod_records WHERE instance=? ORDER BY id DESC LIMIT 1", (inst,)
+        ).fetchone()
+        if r is not None:
+            eod[inst] = r
+
+    # Queue ID per instance: END-OF-MESSAGE, else a later RCPT (the first
+    # RCPT has none).
+    instance_qid: dict[str, str] = {
+        inst: r["queue_id"] for inst, r in eod.items() if r["queue_id"]
+    }
     for v in verdicts.values():
         if v["instance"] and v["queue_id"]:
             instance_qid.setdefault(v["instance"], v["queue_id"])
@@ -274,12 +318,17 @@ def trace(
     transactions: list[Transaction] = []
     used_rows: set[int] = set()
     claimed_qids = {v["queue_id"] for v in verdicts.values() if v["queue_id"]}
+    claimed_qids |= set(instance_qid.values())
     for group in groups.values():
         first = group[0]
         qid = instance_qid.get(first["instance"] or "") or first["queue_id"]
         tx = Transaction(time=first["ts"], sender=first["sender"],
                          client_address=first["client_address"],
                          client_name=first["client_name"], postfix_queue_id=qid)
+        data = eod.get(first["instance"] or "")
+        if data is not None:
+            tx.data = {"ts": data["ts"], "recipient_count": data["recipient_count"],
+                       "size": data["size"]}
         for v in group:
             d = Delivery(recipient=v["recipient"] or "", verdict=_verdict_dict(v))
             match = _match_row(rows, used_rows, v, qid, claimed_qids)
@@ -321,7 +370,32 @@ def trace(
         used_rows.add(row["id"])
 
     transactions.sort(key=lambda t: t.time, reverse=True)
-    return transactions[:limit]
+    transactions = transactions[:limit]
+    if antispam is not None:
+        for tx in transactions:
+            _check_antispam(tx, antispam, now)
+    return transactions
+
+
+def _check_antispam(tx: Transaction, source: rspamd.HistorySource, now: datetime) -> None:
+    """U38: accepted after DATA, never queued, long enough ago → rspamd."""
+    if tx.data is None or any(d.queue for d in tx.deliveries):
+        return
+    accepted = {d.recipient for d in tx.deliveries
+                if d.verdict is not None and d.verdict["verdict"] == "ok"}
+    if not accepted:
+        return
+    at = _ts(tx.data["ts"])
+    if now - at < ANTISPAM_AFTER:
+        return
+    rows = source.rows()
+    if rows is None:
+        tx.antispam = {"found": False, "scan": None, "error": source.error or "unavailable"}
+        return
+    scan = rspamd.find(rows, sender=tx.sender, recipients=accepted, at=at,
+                       window=PAIRING_WINDOW)
+    tx.antispam = {"found": scan is not None, "scan": scan.as_dict() if scan else None,
+                   "error": None}
 
 
 def _attempts(conn: sqlite3.Connection, item_id: int) -> list[sqlite3.Row]:
@@ -370,6 +444,17 @@ def _find_verdict(
 ) -> tuple[sqlite3.Row | None, str | None]:
     rcpt = row["recipient_email"].lower()
     if row["postfix_queue_id"]:
+        # END-OF-MESSAGE knows the queue ID of every transaction (U37).
+        v = conn.execute(
+            """
+            SELECT * FROM rcpt_verdicts WHERE lower(recipient)=? AND instance IN
+                (SELECT instance FROM eod_records WHERE queue_id=? AND instance IS NOT NULL)
+            ORDER BY id LIMIT 1
+            """,
+            (rcpt, row["postfix_queue_id"]),
+        ).fetchone()
+        if v is not None:
+            return v, "queue_id"
         v = conn.execute(
             "SELECT * FROM rcpt_verdicts WHERE queue_id=? AND lower(recipient)=?"
             " ORDER BY id LIMIT 1",
@@ -425,8 +510,36 @@ def format_text(transactions: list[Transaction]) -> list[str]:
         lines.append(f"{_plain(tx.time)}  from {tx.sender or '<>'}  client {client}{qid}")
         for d in tx.deliveries:
             lines.extend(_format_delivery(d))
+        if tx.antispam is not None:
+            lines.extend(_format_antispam(tx.antispam))
         lines.append("")
     return lines
+
+
+def _format_antispam(antispam: dict[str, Any]) -> list[str]:
+    scan = antispam.get("scan")
+    if not scan:
+        out = []
+        if antispam.get("error"):
+            out.append(f"  (rspamd history unavailable: {antispam['error']})")
+        out.append("  Postfix accepted the message after DATA, it never reached the router —"
+                   " most likely refused by the antispam; see shpd-mail trace --postfix")
+        return out
+    score = "-" if scan["score"] is None else f"{scan['score']:g}"
+    if scan.get("required_score") is not None:
+        score += f" / {scan['required_score']:g}"
+    line = f"  antispam (rspamd): {scan['action']}, score {score}"
+    if scan["viruses"]:
+        line += "  virus: " + ", ".join(scan["viruses"])
+    elif scan["symbols"]:
+        line += "  symbols: " + " ".join(scan["symbols"])
+    out = [line]
+    if scan["action"] == "reject":
+        out.append("  refused during SMTP (5xx) — the sending server got the rejection")
+    else:
+        out.append("  let through by the antispam; maybe still in the Postfix queue"
+                   " (mailq; shpd-mail trace --postfix)")
+    return out
 
 
 def _format_delivery(d: Delivery) -> list[str]:

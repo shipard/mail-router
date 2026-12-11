@@ -15,13 +15,14 @@ import logging.handlers
 import os
 import sys
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from . import __version__, report
+from . import __version__, report, rspamd
 from . import journal as journal_schema
 from . import queue as queue_schema
 from .address import parse_recipient
@@ -294,6 +295,10 @@ def _since(value: str | None) -> datetime | None:
         raise SystemExit(2) from None
 
 
+#: The rspamd history for ``trace`` (U38); tests replace it.
+rspamd_history: Callable[[], rspamd.HistorySource] = rspamd.History
+
+
 def cmd_trace(args: argparse.Namespace) -> int:
     """Exit 0 also when nothing matches (the answer is "no")."""
     config = _load(args.config)
@@ -301,7 +306,7 @@ def cmd_trace(args: argparse.Namespace) -> int:
     assert since is not None
     with _Stores(config) as st:
         result = trace(st.queue.conn, st.journal.conn, args.query, since=since,
-                       limit=args.limit)
+                       limit=args.limit, antispam=rspamd_history())
     if args.json:
         _print_json([t.as_dict() for t in result])
         return 0
