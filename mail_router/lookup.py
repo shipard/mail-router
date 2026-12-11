@@ -52,6 +52,9 @@ def lookup_problems(payload: object) -> tuple[list[str], list[str]]:
             value = entry.get(name)
             if not isinstance(value, str) or not value.strip():
                 errors.append(f"data_sources.{key}.{name}: must be a non-empty string")
+        token = entry.get("api_token")
+        if isinstance(token, str) and "XXXX" in token:
+            warnings.append(f"data_sources.{key}.api_token: template placeholder, fill in")
         url = entry.get("api_url")
         if isinstance(url, str) and url.strip() and not url.startswith(("https://", "http://")):
             warnings.append(f"data_sources.{key}.api_url: not an http(s) URL")

@@ -43,10 +43,13 @@ def setup(tmp_path: Path) -> Path:
 # --- lookup validation ------------------------------------------------------
 
 
-def test_example_lookup_is_valid() -> None:
+def test_example_lookup_is_valid_but_flags_placeholders() -> None:
     errors, warnings = lookup_problems(json.loads((REPO / "deploy/lookup.example.json").read_text()))
     assert errors == []
-    assert warnings == []
+    assert warnings == [
+        "data_sources.4l3j-z0bz-kz39-echj.api_token: template placeholder, fill in",
+        "data_sources.firma-xyz.api_token: template placeholder, fill in",
+    ]
 
 
 def test_lookup_errors_are_all_listed() -> None:

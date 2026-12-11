@@ -25,10 +25,12 @@ def _write(tmp_path: Path, data: object) -> Path:
     return p
 
 
-def test_example_config_is_valid() -> None:
+def test_example_config_is_valid_but_flags_placeholders() -> None:
     report = check(REPO / "deploy" / "config.example.yaml")
     assert report.errors == []
-    assert report.warnings == []
+    assert report.warnings == [
+        "alerts.to_addresses: admin@example.com is a template placeholder",
+    ]
     assert report.config is not None
     assert report.config.queue.prune_delivered_days == 7
 

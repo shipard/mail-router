@@ -231,6 +231,13 @@ def validate(raw: Any, report: ConfigReport) -> None:
         and not alerts.get("to_addresses")
     ):
         report.warnings.append("alerts.to_addresses: alerts are enabled but nobody receives them")
+    if isinstance(alerts, dict) and isinstance(alerts.get("to_addresses"), list):
+        for addr in alerts["to_addresses"]:
+            if isinstance(addr, str) and addr.lower().endswith("@example.com"):
+                report.warnings.append(f"alerts.to_addresses: {addr} is a template placeholder")
+    sync = raw.get("lookup_sync")
+    if isinstance(sync, dict) and "XXXX" in str(sync.get("api_key", "")):
+        report.warnings.append("lookup_sync.api_key: template placeholder, fill in")
 
 
 def _build(raw: dict[str, Any]) -> Config:
