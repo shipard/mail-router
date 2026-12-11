@@ -82,27 +82,46 @@ Pokud teď najede, máš jistotu, že problém je v sandboxu. V LXC container je
 čistý (`RuntimeDirectory` i `ReadWritePaths` v pořádku), `daemon-reload`
 + restart služeb nepomůže — pomůže až reboot stroje.
 
-**Pravděpodobná příčina:** rozbité stohování mountů za běhu — bind
-mount pro Postfix chroot (`/etc/fstab`) + `RuntimeDirectory` +
-sandbox namespace služeb. Typicky po opakovaném `mount -a`,
-starém `install.sh`, nebo aktualizaci za běhu služeb: na `/run/…` vznikne
-stožený/duplicitní mount, který whitelist `ReadWritePaths` při stavbě
-namespace už nepokrývá. (Mechanismus nebyl forenzně potvrzen — stroj
-byl rebootnut dřív.)
+**Příčina (potvrzeno 2026-12-11 na čistém kontejneru, #208):** všechny tři
+služby sdílejí `RuntimeDirectory=shipard-mail-router` a systemd ten adresář
+bez `RuntimeDirectoryPreserve=` **smaže při každém zastavení služby** —
+stačí `systemctl restart shipard-mail-router.target` nebo restart jedné
+služby. Bind mount v chrootu Postfixu pak drží smazaný adresář
+(`findmnt` ukáže zdroj `tmpfs[/shipard-mail-router//deleted]`), nové
+spuštění služeb ve svém sandboxu narazí na `Read-only file system`
+a skončí v restart smyčce. Opakované `mount -a` přidává stožené mounty
+navrch.
 
-**Diagnostika příště, před rebootem:**
+Od verze 0.2.0 mají unity `RuntimeDirectoryPreserve=yes`: adresář
+zastavení služeb přežije (zmizí až rebootem) a mount zůstává platný.
+`shpd-mail doctor` mount na smazaný adresář hlásí jako FAIL.
+
+**Diagnostika:**
 
 ```bash
+sudo shpd-mail doctor
 findmnt -R /run/shipard-mail-router
 findmnt -R /var/spool/postfix/var/run/shipard-mail-router
-# podezřelé: víc než jeden záznam na téže cestě (stožené mounty),
-# nebo ro/ properties
+# podezřelé: zdroj s //deleted, víc než jeden záznam na téže cestě
+# (stožené mounty), nebo ro/ properties
 ```
 
-**Fix bez rebootu (zkusit v tomto pořadí):** odpojit stožené mounty
-(`umount` opakovaně, dokud cesta nezmizí z findmnt), `mount -a` jednou,
-`systemctl restart shipard-mail-router.target`. Když nic — reboot je
-známý fungující fix.
+**Fix bez rebootu:**
+
+```bash
+sudo systemctl stop shipard-mail-router.target shipard-mail-router-policy \
+    shipard-mail-router-receiver shipard-mail-router-worker
+while mountpoint -q /var/spool/postfix/var/run/shipard-mail-router; do
+    sudo umount /var/spool/postfix/var/run/shipard-mail-router
+done
+sudo systemctl start shipard-mail-router.target
+sudo mount /var/spool/postfix/var/run/shipard-mail-router
+sudo shpd-mail doctor
+```
+
+Starší unity bez `RuntimeDirectoryPreserve=` opraví
+`sudo shpd-mail upgrade --full` (při tomto restartu ještě mount spadne —
+po něm jednou projdi fix výše).
 
 **Prevence:** nespouštět `mount -a` přes běžící služby. `shpd-mail install`
 připojuje jen jednu cestu a jen když připojená není (`mountpoint -q`),

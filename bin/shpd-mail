@@ -603,6 +603,11 @@ cmd_doctor() {
     if [[ $postfix_ok -eq 1 ]]; then
         if ! grep -qF "$CHROOT_RUN" /etc/fstab; then
             fail "/etc/fstab has no bind mount for $CHROOT_RUN — sudo shpd-mail install"
+        elif mountpoint -q "$CHROOT_RUN" \
+            && [[ "$(findmnt -n -o SOURCE "$CHROOT_RUN" | head -n1)" == *deleted* ]]; then
+            fail "bind mount $CHROOT_RUN points to a deleted directory — docs/troubleshooting.md, Read-only file system"
+        elif [[ "$(findmnt -n -o TARGET "$CHROOT_RUN" | wc -l)" -gt 1 ]]; then
+            fail "bind mount $CHROOT_RUN is stacked $(findmnt -n -o TARGET "$CHROOT_RUN" | wc -l)× — docs/troubleshooting.md, Read-only file system"
         elif mountpoint -q "$CHROOT_RUN"; then
             ok "bind mount $CHROOT_RUN"
         else

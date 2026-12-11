@@ -9,6 +9,11 @@ User=shipard-mail-router
 Group=shipard-mail-router
 RuntimeDirectory=shipard-mail-router
 RuntimeDirectoryMode=0775
+# Keep the socket directory when the service stops: all three units share
+# it and it is bind-mounted into the Postfix chroot. Without this, any
+# stop or restart deletes it and the bind mount points to a deleted
+# directory (docs/troubleshooting.md, stale bind mount).
+RuntimeDirectoryPreserve=yes
 ExecStart=/opt/shipard-mail-router/venv/bin/shipard-mail-router-worker
 Restart=on-failure
 RestartSec=5
