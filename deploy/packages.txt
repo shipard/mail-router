@@ -1,0 +1,19 @@
+# OS packages for shipard-mail-router (shipard:docs/services.md §6).
+# Read by `shpd-mail install` (missing ones via apt-get) and checked by
+# `shpd-mail doctor`. One package per line.
+
+# Python runtime — the router runs from /opt/shipard-mail-router/venv
+python3
+python3-venv
+
+# upgrade = git pull in /opt/shipard-mail-router/src
+git
+
+# lookup-sync and delivery over HTTPS
+ca-certificates
+
+# MTA in front of the router (policy server + LMTP)
+postfix
+
+# manual queue inspection from docs/operations.md
+sqlite3

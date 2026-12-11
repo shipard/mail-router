@@ -1,0 +1,750 @@
+#!/usr/bin/env bash
+#
+# shpd-mail — the single entry point of shipard-mail-router
+# (shipard:docs/services.md §4, #208).
+#
+# Bash on purpose: install, doctor, logs and --help must work while the
+# venv does not exist yet or is broken. Data subcommands run through
+# venv/bin/shipard-mail-router-admin as the service user (runuser when
+# started as root), so the administrator only ever types
+# `sudo shpd-mail <verb>`.
+#
+# The whole script lives in functions and `main` is called on the last
+# line: `upgrade` runs `git pull` over this very file, and bash reads a
+# script lazily — without that, the pulled version would be executed from
+# the middle.
+
+set -euo pipefail
+
+readonly SERVICE_USER="shipard-mail-router"
+readonly OPT_DIR="/opt/shipard-mail-router"
+readonly VENV_DIR="$OPT_DIR/venv"
+readonly ETC_DIR="/etc/shipard-mail-router"
+readonly LIB_DIR="/var/lib/shipard-mail-router"
+readonly RUN_DIR="/run/shipard-mail-router"
+readonly CONFIG="$ETC_DIR/config.yaml"
+readonly LOOKUP="$ETC_DIR/lookup.json"
+readonly CHROOT_RUN="/var/spool/postfix/var/run/shipard-mail-router"
+readonly FSTAB_ENTRY="$RUN_DIR  $CHROOT_RUN  none  bind  0 0"
+readonly SYSTEMD_DIR="/etc/systemd/system"
+readonly TARGET="shipard-mail-router.target"
+readonly SERVICES=(policy receiver worker)
+readonly ADMIN="$VENV_DIR/bin/shipard-mail-router-admin"
+
+SRC_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+readonly SRC_DIR
+
+# --------------------------------------------------------------------------
+# helpers
+# --------------------------------------------------------------------------
+
+die() {
+    echo "shpd-mail: $*" >&2
+    exit 1
+}
+
+step() {
+    echo "==> $*"
+}
+
+info() {
+    echo "    $*"
+}
+
+need_root() {
+    [[ $EUID -eq 0 ]] || die "'$1' needs root: sudo shpd-mail $1"
+}
+
+need_canonical_src() {
+    [[ "$SRC_DIR" == "$OPT_DIR/src" ]] \
+        || die "'$1' runs only from the clone in $OPT_DIR/src (this is $SRC_DIR)"
+}
+
+# Run a command as the service user (U3): directly when we already are that
+# user, through runuser when root, otherwise refuse.
+as_service() {
+    if [[ "$(id -un)" == "$SERVICE_USER" ]]; then
+        "$@"
+    elif [[ $EUID -eq 0 ]]; then
+        (cd / && runuser -u "$SERVICE_USER" -- "$@")
+    else
+        die "run via sudo: sudo shpd-mail ${VERB:-<verb>}"
+    fi
+}
+
+git_src() {
+    as_service git -C "$SRC_DIR" "$@"
+}
+
+have_venv() {
+    [[ -x "$ADMIN" ]]
+}
+
+admin() {
+    have_venv || die "venv is missing or broken ($VENV_DIR): sudo shpd-mail install"
+    as_service "$ADMIN" --config "$CONFIG" "$@"
+}
+
+# Read a value from JSON on stdin with the venv's Python (no jq dependency).
+# Usage: json_get <python expression over `d`>
+json_get() {
+    "$VENV_DIR/bin/python" -c "import json,sys; d=json.load(sys.stdin); print($1)"
+}
+
+packages_list() {
+    sed -e 's/#.*//' -e 's/[[:space:]]//g' "$SRC_DIR/deploy/packages.txt" | grep -v '^$' || true
+}
+
+packages_missing() {
+    local pkg
+    while read -r pkg; do
+        if ! dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed"; then
+            echo "$pkg"
+        fi
+    done < <(packages_list)
+}
+
+unit_files() {
+    find "$SRC_DIR/deploy/systemd" -maxdepth 1 -type f \
+        \( -name '*.service' -o -name '*.timer' -o -name '*.target' \) -printf '%f\n' | sort
+}
+
+pyproject_version() {
+    sed -n 's/^version[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' "$SRC_DIR/pyproject.toml" | head -n1
+}
+
+installed_version() {
+    "$VENV_DIR/bin/python" -c 'import mail_router; print(mail_router.__version__)' 2>/dev/null
+}
+
+# --------------------------------------------------------------------------
+# install / upgrade building blocks
+# --------------------------------------------------------------------------
+
+install_packages() {
+    local missing
+    mapfile -t missing < <(packages_missing)
+    if [[ ${#missing[@]} -eq 0 ]]; then
+        info "all packages from deploy/packages.txt are installed"
+        return
+    fi
+    info "installing: ${missing[*]}"
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}"
+}
+
+ensure_user() {
+    if id -u "$SERVICE_USER" >/dev/null 2>&1; then
+        info "user $SERVICE_USER exists"
+    else
+        useradd --system --user-group --home-dir "$OPT_DIR" --shell /usr/sbin/nologin "$SERVICE_USER"
+        info "created user $SERVICE_USER"
+    fi
+}
+
+ensure_dirs() {
+    install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0755 "$OPT_DIR"
+    install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0750 "$ETC_DIR"
+    install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0750 "$LIB_DIR"
+    # $RUN_DIR comes from RuntimeDirectory= in the units — never pre-created.
+    info "$OPT_DIR, $ETC_DIR, $LIB_DIR"
+    # The bootstrap clone is usually made by root; git must run as the
+    # service user (U1), otherwise it reports "dubious ownership".
+    if [[ -n "$(find "$SRC_DIR" ! -user "$SERVICE_USER" -print -quit)" ]]; then
+        chown -R "$SERVICE_USER:$SERVICE_USER" "$SRC_DIR"
+        info "$SRC_DIR now owned by $SERVICE_USER"
+    fi
+}
+
+ensure_venv() {
+    if [[ -x "$VENV_DIR/bin/python" ]]; then
+        info "venv exists"
+    else
+        as_service python3 -m venv "$VENV_DIR"
+        as_service "$VENV_DIR/bin/pip" install --quiet --upgrade pip wheel
+        info "created venv $VENV_DIR"
+    fi
+}
+
+# Non-editable install (U2): the running daemons never see a half-pulled
+# working tree. $1 = "deps" (resolve dependencies) or "no-deps".
+pip_install() {
+    local args=(install --quiet)
+    [[ "$1" == "no-deps" ]] && args+=(--no-deps)
+    as_service "$VENV_DIR/bin/pip" "${args[@]}" "$SRC_DIR"
+    info "installed shipard-mail-router $(installed_version) ($1)"
+}
+
+ensure_symlink() {
+    local target="$SRC_DIR/bin/shpd-mail"
+    if [[ "$(readlink /usr/bin/shpd-mail 2>/dev/null || true)" == "$target" ]]; then
+        info "/usr/bin/shpd-mail exists"
+    else
+        ln -sfn "$target" /usr/bin/shpd-mail
+        info "/usr/bin/shpd-mail -> $target"
+    fi
+}
+
+ensure_templates() {
+    local src dst
+    for pair in "config.example.yaml:$CONFIG" "lookup.example.json:$LOOKUP"; do
+        src="$SRC_DIR/deploy/${pair%%:*}"
+        dst="${pair#*:}"
+        if [[ -e "$dst" ]]; then
+            info "$dst exists, kept"
+        else
+            install -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0640 "$src" "$dst"
+            info "$dst created from template — EDIT BEFORE STARTING"
+        fi
+    done
+}
+
+# Copy units that differ; prints the names of changed ones on stdout.
+sync_units() {
+    local unit
+    while read -r unit; do
+        if ! cmp -s "$SRC_DIR/deploy/systemd/$unit" "$SYSTEMD_DIR/$unit"; then
+            install -m 0644 "$SRC_DIR/deploy/systemd/$unit" "$SYSTEMD_DIR/$unit"
+            echo "$unit"
+        fi
+    done < <(unit_files)
+}
+
+install_units() {
+    local changed
+    mapfile -t changed < <(sync_units)
+    if [[ ${#changed[@]} -eq 0 ]]; then
+        info "units up to date"
+    else
+        systemctl daemon-reload
+        info "installed: ${changed[*]} (daemon-reload)"
+    fi
+}
+
+# Bind mount of the socket directory into the Postfix chroot + group (U4).
+# Mounts only this one path and only when it is not mounted yet — never
+# `mount -a` over running services (docs/troubleshooting.md, stacked mounts).
+ensure_postfix_bridge() {
+    if [[ ! -d /var/spool/postfix ]]; then
+        info "Postfix is not installed, skipping bind mount and group"
+        return
+    fi
+    mkdir -p "$CHROOT_RUN"
+    if grep -qF "$CHROOT_RUN" /etc/fstab; then
+        info "/etc/fstab has the bind mount entry"
+    else
+        {
+            echo ""
+            echo "# shipard-mail-router — makes router sockets visible inside the postfix chroot"
+            echo "$FSTAB_ENTRY"
+        } >>/etc/fstab
+        info "bind mount entry added to /etc/fstab"
+    fi
+    if mountpoint -q "$CHROOT_RUN"; then
+        info "bind mount is active"
+    elif [[ -d "$RUN_DIR" ]] && mount "$CHROOT_RUN"; then
+        info "bind mount activated"
+    else
+        info "bind mount not active yet ($RUN_DIR appears when the router starts)"
+        BIND_PENDING=1
+    fi
+    if id -nG postfix 2>/dev/null | tr ' ' '\n' | grep -qx "$SERVICE_USER"; then
+        info "postfix is in group $SERVICE_USER"
+    else
+        usermod -aG "$SERVICE_USER" postfix
+        info "postfix added to group $SERVICE_USER (restart postfix to apply)"
+    fi
+}
+
+# --------------------------------------------------------------------------
+# verbs
+# --------------------------------------------------------------------------
+
+cmd_install() {
+    need_root install
+    need_canonical_src install
+    BIND_PENDING=0
+
+    step "OS packages (deploy/packages.txt)"
+    install_packages
+    step "user"
+    ensure_user
+    step "directories"
+    ensure_dirs
+    step "venv"
+    ensure_venv
+    step "package"
+    pip_install deps
+    step "CLI symlink"
+    ensure_symlink
+    step "config and lookup templates"
+    ensure_templates
+    step "systemd units"
+    install_units
+    step "Postfix chroot bind mount and group"
+    ensure_postfix_bridge
+
+    cat <<EOF
+
+Installed. The service was NOT started. Next:
+
+  1. Edit $CONFIG and $LOOKUP
+     (or configure lookup_sync in config.yaml), then:
+       sudo shpd-mail config-check
+  2. Postfix main.cf — see $SRC_DIR/deploy/postfix/main.cf.example
+       sudo systemctl restart postfix
+  3. Start the router and the daily queue prune:
+       sudo systemctl enable --now $TARGET shipard-mail-router-prune.timer
+     optional, lookup.json from the hosting:
+       sudo systemctl enable --now shipard-mail-router-lookup-sync.timer
+EOF
+    if [[ $BIND_PENDING -eq 1 ]]; then
+        cat <<EOF
+  4. After the first start, mount the socket directory into the chroot:
+       sudo mount $CHROOT_RUN
+EOF
+    fi
+    cat <<EOF
+  *. Check everything:
+       sudo shpd-mail doctor
+EOF
+}
+
+cmd_upgrade() {
+    need_root upgrade
+    need_canonical_src upgrade
+    local dry_run=0 full=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --dry-run) dry_run=1 ;;
+            --full) full=1 ;;
+            *) die "upgrade: unknown option $1" ;;
+        esac
+        shift
+    done
+
+    step "pre-flight"
+    local branch dirty
+    branch="$(git_src symbolic-ref --quiet --short HEAD)" \
+        || die "detached HEAD in $SRC_DIR — check out a branch first"
+    dirty="$(git_src status --porcelain)"
+    if [[ -n "$dirty" ]]; then
+        echo "$dirty" >&2
+        die "working tree in $SRC_DIR is not clean"
+    fi
+    git_src rev-parse --abbrev-ref '@{upstream}' >/dev/null 2>&1 \
+        || die "branch $branch has no upstream"
+    info "branch $branch, clean"
+
+    step "git fetch"
+    git_src fetch --quiet
+    local old new count ahead
+    old="$(git_src rev-parse --short HEAD)"
+    count="$(git_src rev-list --count 'HEAD..@{upstream}')"
+    ahead="$(git_src rev-list --count '@{upstream}..HEAD')"
+    [[ "$ahead" -eq 0 ]] || die "$ahead local commit(s) not in upstream — fast-forward impossible"
+    if [[ "$count" -eq 0 && $full -eq 0 ]]; then
+        echo "Already up to date ($old)."
+        return 0
+    fi
+    info "incoming commits: $count"
+    git_src log --oneline --no-decorate 'HEAD..@{upstream}' | sed 's/^/      /'
+
+    local changed do_pkgs=$full do_deps=$full do_code=$full do_units=$full
+    changed="$(git_src diff --name-only 'HEAD' '@{upstream}')"
+    grep -qx 'deploy/packages.txt' <<<"$changed" && do_pkgs=1
+    grep -qx 'pyproject.toml' <<<"$changed" && do_deps=1
+    grep -q '^mail_router/' <<<"$changed" && do_code=1
+    grep -q '^deploy/systemd/' <<<"$changed" && do_units=1
+    local do_restart=0
+    [[ $do_deps -eq 1 || $do_code -eq 1 || $do_units -eq 1 ]] && do_restart=1
+
+    plan_line() {
+        if [[ $1 -eq 1 ]]; then info "[run]  $2"; else info "[skip] $2"; fi
+    }
+    step "plan"
+    plan_line 1 "git pull --ff-only"
+    plan_line "$do_pkgs" "install missing OS packages (deploy/packages.txt)"
+    if [[ $do_deps -eq 1 ]]; then
+        plan_line 1 "pip install with dependencies (pyproject.toml)"
+    else
+        plan_line "$do_code" "pip install --no-deps (mail_router/)"
+    fi
+    plan_line "$do_units" "refresh systemd units + daemon-reload (deploy/systemd/)"
+    plan_line "$do_restart" "systemctl restart $TARGET (timers: daemon-reload only)"
+    plan_line 1 "status"
+    if [[ $dry_run -eq 1 ]]; then
+        echo "Dry run — nothing changed."
+        return 0
+    fi
+
+    step "git pull"
+    git_src pull --ff-only --quiet
+    new="$(git_src rev-parse --short HEAD)"
+    if [[ $do_pkgs -eq 1 ]]; then
+        step "OS packages"
+        install_packages
+    fi
+    if [[ $do_deps -eq 1 ]]; then
+        step "package (with dependencies)"
+        pip_install deps
+    elif [[ $do_code -eq 1 ]]; then
+        step "package"
+        pip_install no-deps
+    fi
+    if [[ $do_units -eq 1 ]]; then
+        step "systemd units"
+        install_units
+    fi
+    if [[ $do_restart -eq 1 ]]; then
+        step "restart"
+        if systemctl is-active --quiet "$TARGET"; then
+            systemctl restart "$TARGET"
+            info "$TARGET restarted"
+        else
+            info "$TARGET is not active — not starting it"
+        fi
+    fi
+    echo
+    echo "Upgraded $old → $new ($count commits)"
+    echo
+    cmd_status
+}
+
+unit_state() {
+    local active enabled
+    active="$(systemctl is-active "$1" 2>/dev/null || true)"
+    enabled="$(systemctl is-enabled "$1" 2>/dev/null || true)"
+    printf '  %-46s %-10s %s\n' "$1" "${active:-unknown}" "${enabled:-not-installed}"
+}
+
+cmd_status() {
+    local version hash
+    version="$(installed_version || echo "not installed")"
+    hash="$(git_src rev-parse --short HEAD 2>/dev/null || echo "no git")"
+    echo "shipard-mail-router $version ($hash)"
+    echo
+    echo "Units:"
+    unit_state "$TARGET"
+    local s
+    for s in "${SERVICES[@]}"; do
+        unit_state "shipard-mail-router-$s.service"
+    done
+    unit_state shipard-mail-router-lookup-sync.timer
+    unit_state shipard-mail-router-prune.timer
+
+    local last result
+    last="$(systemctl show -p ExecMainExitTimestamp --value shipard-mail-router-lookup-sync.service 2>/dev/null || true)"
+    result="$(systemctl show -p Result --value shipard-mail-router-lookup-sync.service 2>/dev/null || true)"
+    echo "  lookup-sync last run: ${last:-never} (${result:-n/a})"
+
+    echo
+    if ! have_venv; then
+        echo "Queue and lookup: venv missing — sudo shpd-mail install"
+        return 0
+    fi
+    local data
+    if ! data="$(admin status-data --json 2>&1)"; then
+        echo "$data"
+        return 1
+    fi
+    json_get '"\n".join([
+        "Queue:",
+        "  pending %(pending)s, in_flight %(in_flight)s (stale > 1 min: %(in_flight_stale)s), delivered %(delivered)s, dead_letter %(dead_letter)s" % d["queue"],
+        "  oldest pending: %s" % ("-" if d["queue"]["oldest_pending_age"] is None else "%ss" % d["queue"]["oldest_pending_age"]),
+        "",
+        "Lookup: %s" % d["lookup"]["path"],
+        "  %s, %s DS, hosts: %s" % ("valid" if d["lookup"]["valid"] else "INVALID", d["lookup"]["ds_count"], ", ".join(d["lookup"]["hosts"]) or "-"),
+        "  changed: %s, ETag: %s, sync: %s" % (d["lookup"]["mtime"] or "-", d["lookup"]["etag"] or "-", "configured" if d["lookup"]["sync_configured"] else "not configured"),
+    ])' <<<"$data"
+}
+
+# --- doctor ---------------------------------------------------------------
+
+DOCTOR_FAILS=0
+DOCTOR_WARNS=0
+
+ok() { printf 'OK    %s\n' "$*"; }
+warn() { printf 'WARN  %s\n' "$*"; DOCTOR_WARNS=$((DOCTOR_WARNS + 1)); }
+fail() { printf 'FAIL  %s\n' "$*"; DOCTOR_FAILS=$((DOCTOR_FAILS + 1)); }
+
+# FAIL when the router is supposed to be running, WARN before the first start.
+fail_if_running() {
+    if [[ $ROUTER_ACTIVE -eq 1 ]]; then fail "$*"; else warn "$* (router not running)"; fi
+}
+
+check_path() {
+    # check_path <path> <owner> <octal mode>
+    local actual
+    if [[ ! -e "$1" ]]; then
+        fail "$1 is missing"
+        return
+    fi
+    actual="$(stat -c '%U %a' "$1")"
+    if [[ "$actual" == "$2 $3" ]]; then
+        ok "$1 ($actual)"
+    else
+        warn "$1 is '$actual', expected '$2 $3'"
+    fi
+}
+
+cmd_doctor() {
+    ROUTER_ACTIVE=0
+    systemctl is-active --quiet "$TARGET" 2>/dev/null && ROUTER_ACTIVE=1
+
+    # user and directories
+    if id -u "$SERVICE_USER" >/dev/null 2>&1; then
+        ok "user $SERVICE_USER"
+    else
+        fail "user $SERVICE_USER does not exist — sudo shpd-mail install"
+    fi
+    check_path "$OPT_DIR" "$SERVICE_USER" 755
+    check_path "$ETC_DIR" "$SERVICE_USER" 750
+    check_path "$LIB_DIR" "$SERVICE_USER" 750
+    if [[ "$SRC_DIR" != "$OPT_DIR/src" ]]; then
+        warn "running from $SRC_DIR, not from the clone in $OPT_DIR/src"
+    elif [[ "$(stat -c %U "$SRC_DIR")" == "$SERVICE_USER" ]]; then
+        ok "$SRC_DIR owned by $SERVICE_USER"
+    else
+        fail "$SRC_DIR is not owned by $SERVICE_USER (git would refuse) — sudo shpd-mail install"
+    fi
+    [[ $EUID -eq 0 ]] && check_path "$CONFIG" "$SERVICE_USER" 640
+
+    # OS packages
+    local missing
+    mapfile -t missing < <(packages_missing)
+    if [[ ${#missing[@]} -eq 0 ]]; then
+        ok "OS packages from deploy/packages.txt"
+    else
+        fail "missing OS packages: ${missing[*]} — sudo shpd-mail install"
+    fi
+
+    # venv
+    local venv_ok=0 version expected
+    if ! have_venv; then
+        fail "venv $VENV_DIR missing or without shipard-mail-router — sudo shpd-mail install"
+    elif ! version="$(installed_version)"; then
+        fail "venv exists but 'import mail_router' fails — sudo shpd-mail install"
+    else
+        venv_ok=1
+        expected="$(pyproject_version)"
+        if [[ "$version" == "$expected" ]]; then
+            ok "venv, mail_router $version"
+        else
+            warn "venv has mail_router $version, source tree is $expected — sudo shpd-mail upgrade --full"
+        fi
+    fi
+
+    # config and lookup (the same validation as config-check and daemon start)
+    local check_json="" config_ok=0
+    if [[ $venv_ok -eq 1 ]]; then
+        if [[ $EUID -ne 0 && "$(id -un)" != "$SERVICE_USER" ]]; then
+            warn "config not checked — run as root: sudo shpd-mail doctor"
+        else
+            check_json="$(admin config-check --json 2>/dev/null || true)"
+            local line
+            while IFS= read -r line; do
+                case "$line" in
+                    FAIL*) fail "${line#FAIL }" ;;
+                    WARN*) warn "${line#WARN }" ;;
+                    OK*) ok "${line#OK }" ;;
+                esac
+            done < <(json_get '"\n".join(
+                [("FAIL %s: %s" % (k, e)) for k in ("config", "lookup") if k in d for e in d[k]["errors"]]
+                + [("WARN %s: %s" % (k, w)) for k in ("config", "lookup") if k in d for w in d[k]["warnings"]]
+                + [("OK %s %s" % (k, d[k]["path"])) for k in ("config", "lookup") if k in d and not d[k]["errors"]]
+            )' <<<"$check_json" 2>/dev/null || echo "FAIL config-check did not run: $check_json")
+            [[ "$(json_get 'd["ok"]' <<<"$check_json" 2>/dev/null)" == "True" ]] && config_ok=1
+        fi
+    fi
+
+    # systemd units
+    local unit
+    while read -r unit; do
+        if [[ ! -f "$SYSTEMD_DIR/$unit" ]]; then
+            fail "unit $unit not installed — sudo shpd-mail install"
+        elif ! cmp -s "$SRC_DIR/deploy/systemd/$unit" "$SYSTEMD_DIR/$unit"; then
+            warn "unit $unit differs from the repository — sudo shpd-mail upgrade --full"
+        fi
+    done < <(unit_files)
+    if [[ $ROUTER_ACTIVE -eq 1 ]]; then
+        ok "$TARGET is active"
+    else
+        warn "$TARGET is not active — sudo systemctl enable --now $TARGET"
+    fi
+    local s
+    for s in "${SERVICES[@]}"; do
+        if [[ $ROUTER_ACTIVE -eq 1 ]] && ! systemctl is-active --quiet "shipard-mail-router-$s.service"; then
+            fail "shipard-mail-router-$s.service is not running — shpd-mail logs"
+        fi
+    done
+    if systemctl is-enabled --quiet shipard-mail-router-prune.timer 2>/dev/null; then
+        ok "prune timer enabled"
+    else
+        warn "shipard-mail-router-prune.timer not enabled — delivered mail is never pruned"
+    fi
+
+    # Postfix side
+    local postfix_ok=1
+    if [[ ! -d /var/spool/postfix ]] || ! command -v postconf >/dev/null; then
+        fail "Postfix is not installed"
+        postfix_ok=0
+    fi
+    if [[ $postfix_ok -eq 1 ]]; then
+        if ! grep -qF "$CHROOT_RUN" /etc/fstab; then
+            fail "/etc/fstab has no bind mount for $CHROOT_RUN — sudo shpd-mail install"
+        elif mountpoint -q "$CHROOT_RUN"; then
+            ok "bind mount $CHROOT_RUN"
+        else
+            fail_if_running "bind mount $CHROOT_RUN is not active — sudo mount $CHROOT_RUN"
+        fi
+        if id -nG postfix 2>/dev/null | tr ' ' '\n' | grep -qx "$SERVICE_USER"; then
+            ok "postfix is in group $SERVICE_USER"
+        else
+            fail "postfix is not in group $SERVICE_USER — sudo shpd-mail install"
+        fi
+        doctor_main_cf "$check_json" "$config_ok"
+    fi
+
+    # sockets (only meaningful while the router runs)
+    if [[ $ROUTER_ACTIVE -eq 1 ]]; then
+        local sock
+        for sock in policy.sock lmtp.sock; do
+            if [[ -S "$RUN_DIR/$sock" ]]; then
+                ok "socket $RUN_DIR/$sock"
+            else
+                fail "socket $RUN_DIR/$sock missing"
+            fi
+            if [[ $postfix_ok -eq 1 && ! -S "$CHROOT_RUN/$sock" ]]; then
+                fail "socket $sock not visible in the Postfix chroot ($CHROOT_RUN)"
+            fi
+        done
+    fi
+
+    # lookup-sync reachability (one GET, nothing written)
+    if [[ $config_ok -eq 1 ]]; then
+        local probe rc=0
+        probe="$(admin lookup-sync-probe 2>&1)" || rc=$?
+        case $rc in
+            0) ok "lookup-sync URL: $probe" ;;
+            2) ;; # not configured — lookup.json is hand-managed
+            *) warn "lookup-sync URL: $probe (router keeps the current lookup.json)" ;;
+        esac
+    fi
+
+    echo
+    echo "doctor: $DOCTOR_FAILS failure(s), $DOCTOR_WARNS warning(s)"
+    [[ $DOCTOR_FAILS -eq 0 ]]
+}
+
+doctor_main_cf() {
+    local transport restrictions domains
+    transport="$(postconf -h virtual_transport 2>/dev/null || true)"
+    restrictions="$(postconf -h smtpd_recipient_restrictions 2>/dev/null || true)"
+    domains="$(postconf -h virtual_mailbox_domains 2>/dev/null || true)"
+    if [[ "$transport" == lmtp:unix:*shipard-mail-router/lmtp.sock ]]; then
+        ok "main.cf virtual_transport = $transport"
+    else
+        fail_if_running "main.cf virtual_transport is '$transport', expected lmtp:unix:/var/run/shipard-mail-router/lmtp.sock (deploy/postfix/main.cf.example)"
+    fi
+    if [[ "$restrictions" == *"check_policy_service unix:"*"shipard-mail-router/policy.sock"* ]]; then
+        ok "main.cf smtpd_recipient_restrictions use the policy server"
+    else
+        fail_if_running "main.cf smtpd_recipient_restrictions do not call check_policy_service unix:/var/run/shipard-mail-router/policy.sock"
+    fi
+    if [[ $2 -eq 1 ]]; then
+        local host missing=()
+        while read -r host; do
+            [[ -z "$host" ]] && continue
+            [[ " ${domains//,/ } " == *" $host "* ]] || missing+=("$host")
+        done < <(json_get '"\n".join(d["lookup"].get("hosts", []))' <<<"$1")
+        if [[ ${#missing[@]} -eq 0 ]]; then
+            ok "main.cf virtual_mailbox_domains cover the lookup hosts"
+        else
+            fail_if_running "main.cf virtual_mailbox_domains ('$domains') miss lookup hosts: ${missing[*]}"
+        fi
+    fi
+}
+
+cmd_logs() {
+    local args=(-u 'shipard-mail-router*') n=100 follow=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -f | --follow) follow=1 ;;
+            -n | --lines)
+                [[ $# -ge 2 ]] || die "logs: $1 needs a number"
+                n="$2"
+                shift
+                ;;
+            --postfix) args+=(-u 'postfix@-.service') ;;
+            *) die "logs: unknown option $1" ;;
+        esac
+        shift
+    done
+    args+=(-n "$n" --no-pager)
+    [[ $follow -eq 1 ]] && args+=(-f)
+    exec journalctl "${args[@]}"
+}
+
+cmd_lookup_sync() {
+    need_root lookup-sync
+    local unit=shipard-mail-router-lookup-sync.service since rc=0
+    since="$(date '+%Y-%m-%d %H:%M:%S')"
+    systemctl start "$unit" || rc=$?
+    journalctl -u "$unit" --since "$since" --no-pager -o cat
+    echo "result: $(systemctl show -p Result --value "$unit")"
+    return $rc
+}
+
+usage() {
+    cat <<'EOF'
+Usage: sudo shpd-mail <verb> [options]
+
+Shipard mail-router — receives mail from Postfix and delivers it to data
+sources over HTTP. Data verbs switch to the service user by themselves.
+
+Standard verbs (shipard:docs/services.md §4):
+  install                        idempotent installation from /opt/shipard-mail-router/src (root)
+  upgrade [--dry-run] [--full]   git pull, then only the steps the diff needs (root)
+  status                         version, git hash, units, queue and lookup
+  doctor                         check the environment, change nothing (exit 1 on FAIL)
+  config-check [--json]          validate config.yaml and lookup.json
+  logs [-f] [-n N] [--postfix]   journal of all router units (+ Postfix)
+
+Mail-router verbs:
+  stats [--json]                 queue counts, oldest pending item, stale in_flight
+  lookup show <address> [--json] how an address is routed (token shown as prefix only)
+  lookup-sync                    run lookup-sync now and show its result (root)
+  dlq [--limit N]                list dead-letter items
+
+Docs: /opt/shipard-mail-router/src/docs/README.md
+EOF
+}
+
+main() {
+    VERB="${1:-}"
+    [[ $# -gt 0 ]] && shift
+    case "$VERB" in
+        install) cmd_install "$@" ;;
+        upgrade) cmd_upgrade "$@" ;;
+        status) cmd_status "$@" ;;
+        doctor) cmd_doctor "$@" ;;
+        config-check) admin config-check "$@" ;;
+        logs) cmd_logs "$@" ;;
+        stats) admin stats "$@" ;;
+        lookup)
+            [[ "${1:-}" == "show" && $# -ge 2 ]] || die "usage: shpd-mail lookup show <address> [--json]"
+            admin "$@"
+            ;;
+        lookup-sync) cmd_lookup_sync "$@" ;;
+        dlq) admin list-dlq "$@" ;;
+        -h | --help | help | "") usage ;;
+        *)
+            usage >&2
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"
+exit $?

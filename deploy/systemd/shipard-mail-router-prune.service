@@ -1,0 +1,17 @@
+[Unit]
+Description=Shipard mail-router — prune delivered queue items (oneshot)
+
+[Service]
+Type=oneshot
+User=shipard-mail-router
+Group=shipard-mail-router
+# Days come from queue.prune_delivered_days in config.yaml (default 7).
+ExecStart=/opt/shipard-mail-router/venv/bin/shipard-mail-router-admin prune-delivered
+StandardOutput=journal
+StandardError=journal
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/shipard-mail-router

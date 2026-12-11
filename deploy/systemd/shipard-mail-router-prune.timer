@@ -1,0 +1,10 @@
+[Unit]
+Description=Shipard mail-router — daily prune of delivered queue items
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
