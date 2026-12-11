@@ -573,6 +573,34 @@ def cmd_prune(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# rspamd configuration (#208 U31) — install as root, compare read-only
+# ---------------------------------------------------------------------------
+
+
+def cmd_rspamd_files(args: argparse.Namespace) -> int:
+    """Exit 1 when a managed file is missing or differs."""
+    config = _load(args.config)
+    states = rspamd.compare(args.source, args.target, antivirus=config.antispam.antivirus)
+    if args.json:
+        _print_json({"antivirus": config.antispam.antivirus, "target": str(args.target),
+                     "files": states})
+    else:
+        for name, state in states.items():
+            print(f"{state:<8} {args.target}/{name}")
+    return 0 if all(s == "ok" for s in states.values()) else 1
+
+
+def cmd_rspamd_install(args: argparse.Namespace) -> int:
+    config = _load(args.config)
+    changed = rspamd.install_files(args.source, args.target,
+                                   antivirus=config.antispam.antivirus)
+    if changed:
+        audit.info("rspamd_config_installed", extra={"files": changed})
+    _print_json({"antivirus": config.antispam.antivirus, "changed": changed})
+    return 0
+
+
+# ---------------------------------------------------------------------------
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -651,6 +679,18 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("list-dlq", help="list recent dead-letter items (JSON lines)")
     p.add_argument("--limit", type=int, default=50)
     p.set_defaults(func=cmd_list_dlq)
+
+    for verb, func, text in (
+        ("rspamd-files", cmd_rspamd_files, "compare the managed rspamd files (read-only)"),
+        ("rspamd-install", cmd_rspamd_install, "write the managed rspamd files (root)"),
+    ):
+        p = sub.add_parser(verb, help=text)
+        p.add_argument("--source", type=Path, required=True,
+                       help="deploy/rspamd/local.d of the installation")
+        p.add_argument("--target", type=Path, default=rspamd.TARGET_DIR)
+        if verb == "rspamd-files":
+            p.add_argument("--json", action="store_true")
+        p.set_defaults(func=func)
 
     p = sub.add_parser("prune", aliases=["prune-delivered"],
                        help="erase old content, delete old metadata (daily timer)")

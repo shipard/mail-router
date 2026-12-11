@@ -35,6 +35,10 @@ readonly ADMIN="$VENV_DIR/bin/shipard-mail-router-admin"
 readonly REVISION_FILE="$OPT_DIR/revision"
 # Ubuntu 26.04 runs postfix.service; older Debian/Ubuntu postfix@-.service.
 readonly POSTFIX_UNITS="postfix*"
+# rspamd files the router owns (#208 U31); only these are ever written.
+readonly RSPAMD_SRC="deploy/rspamd/local.d"
+readonly RSPAMD_LOCAL_D="/etc/rspamd/local.d"
+readonly CLAMAV_UNITS=(clamav-daemon.service clamav-freshclam.service)
 
 SRC_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 readonly SRC_DIR
@@ -88,6 +92,14 @@ have_venv() {
 admin() {
     have_venv || die "venv is missing or broken ($VENV_DIR): sudo shpd-mail install"
     as_service "$ADMIN" --config "$CONFIG" "$@"
+}
+
+# The few admin verbs that write outside the router's own directories
+# (/etc/rspamd, /etc/postfix) or read root-only files run as root.
+admin_root() {
+    have_venv || die "venv is missing or broken ($VENV_DIR): sudo shpd-mail install"
+    [[ $EUID -eq 0 ]] || die "'${VERB:-<verb>}' needs root: sudo shpd-mail ${VERB:-<verb>}"
+    (cd / && "$ADMIN" --config "$CONFIG" "$@")
 }
 
 # Read a value from JSON on stdin with the venv's Python (no jq dependency).
@@ -248,6 +260,43 @@ install_units() {
     fi
 }
 
+# rspamd configuration from deploy/rspamd/local.d (#208 U31): copies the
+# files that differ, restarts rspamd when something changed, then starts
+# or stops ClamAV according to antispam.antivirus.
+sync_rspamd() {
+    if [[ ! -d /etc/rspamd ]]; then
+        info "rspamd is not installed, skipping its configuration"
+        return
+    fi
+    local out changed antivirus
+    out="$(admin_root rspamd-install --source "$SRC_DIR/$RSPAMD_SRC")" \
+        || die "rspamd configuration: $out"
+    changed="$(json_get '" ".join(d["changed"])' <<<"$out")"
+    antivirus="$(json_get 'd["antivirus"]' <<<"$out")"
+    if [[ -z "$changed" ]]; then
+        info "$RSPAMD_LOCAL_D up to date"
+    else
+        info "$RSPAMD_LOCAL_D: $changed"
+        rspamadm configtest >/dev/null \
+            || die "rspamadm configtest failed — rspamd NOT restarted; see rspamadm configtest"
+        systemctl restart rspamd.service
+        info "rspamd restarted"
+    fi
+    ensure_antivirus_units "$antivirus"
+}
+
+# antispam.antivirus (#208 U34): ClamAV takes about 1 GB of RAM, so a
+# machine with the antivirus off does not run it at all.
+ensure_antivirus_units() {
+    if [[ "$1" == "True" ]]; then
+        systemctl enable --quiet --now "${CLAMAV_UNITS[@]}"
+        info "ClamAV enabled (${CLAMAV_UNITS[*]})"
+    else
+        systemctl disable --quiet --now "${CLAMAV_UNITS[@]}" clamav-daemon.socket 2>/dev/null || true
+        info "antispam.antivirus is false — ClamAV stopped and disabled"
+    fi
+}
+
 # Bind mount of the socket directory into the Postfix chroot + group (U4).
 # Mounts only this one path and only when it is not mounted yet — never
 # `mount -a` over running services (docs/troubleshooting.md, stacked mounts).
@@ -312,6 +361,8 @@ cmd_install() {
     install_units
     step "Postfix chroot bind mount and group"
     ensure_postfix_bridge
+    step "rspamd configuration ($RSPAMD_SRC)"
+    sync_rspamd
 
     cat <<EOF
 
@@ -347,8 +398,9 @@ EOF
 upgrade_plan() {
     local changed full=$3
     changed="$(git_src diff --name-only "$1" "$2")"
-    UP_PKGS=$full UP_DEPS=$full UP_CODE=$full UP_UNITS=$full UP_RESTART=0
+    UP_PKGS=$full UP_DEPS=$full UP_CODE=$full UP_UNITS=$full UP_RSPAMD=$full UP_RESTART=0
     grep -qx 'deploy/packages.txt' <<<"$changed" && UP_PKGS=1
+    grep -q "^$RSPAMD_SRC/" <<<"$changed" && UP_RSPAMD=1
     grep -qx 'pyproject.toml' <<<"$changed" && UP_DEPS=1
     grep -q '^mail_router/' <<<"$changed" && UP_CODE=1
     grep -q '^deploy/systemd/' <<<"$changed" && UP_UNITS=1
@@ -422,6 +474,7 @@ cmd_upgrade() {
     fi
     plan_line "$UP_CODE" "migrate queue.db / journal.db schema (only adds, #208 U12)"
     plan_line "$UP_UNITS" "refresh systemd units + daemon-reload (deploy/systemd/)"
+    plan_line "$UP_RSPAMD" "copy rspamd configuration, restart rspamd if changed ($RSPAMD_SRC/)"
     plan_line "$UP_RESTART" "systemctl restart $TARGET (timers: daemon-reload only)"
     plan_line 1 "write $REVISION_FILE"
     plan_line 1 "status"
@@ -471,6 +524,10 @@ upgrade_after_pull() {
     if [[ $UP_UNITS -eq 1 ]]; then
         step "systemd units"
         install_units
+    fi
+    if [[ $UP_RSPAMD -eq 1 ]]; then
+        step "rspamd configuration"
+        sync_rspamd
     fi
     if [[ $UP_RESTART -eq 1 ]]; then
         step "restart"
@@ -728,6 +785,9 @@ cmd_doctor() {
         doctor_main_cf "$check_json" "$config_ok"
     fi
 
+    # antispam in front of Postfix (#208 D15–D22)
+    [[ $config_ok -eq 1 ]] && doctor_rspamd
+
     # sockets (only meaningful while the router runs)
     if [[ $ROUTER_ACTIVE -eq 1 ]]; then
         local sock
@@ -829,6 +889,28 @@ doctor_main_cf() {
         else
             fail_if_running "main.cf virtual_mailbox_domains ('$domains') miss lookup hosts: ${missing[*]}"
         fi
+    fi
+}
+
+# The rspamd files the router owns must match the repository (U31).
+doctor_rspamd() {
+    if [[ ! -d /etc/rspamd ]]; then
+        fail "rspamd is not installed — sudo shpd-mail install"
+        return
+    fi
+    local state path n=0 bad=0
+    while read -r state path; do
+        n=$((n + 1))
+        case "$state" in
+            ok) ;;
+            missing) bad=1; fail "$path is missing — sudo shpd-mail install" ;;
+            *) bad=1; warn "$path differs from the repository (local edits belong to /etc/rspamd/override.d/) — sudo shpd-mail install" ;;
+        esac
+    done < <(admin rspamd-files --source "$SRC_DIR/$RSPAMD_SRC" 2>&1 || true)
+    if [[ $n -eq 0 ]]; then
+        fail "rspamd-files did not run"
+    elif [[ $bad -eq 0 ]]; then
+        ok "rspamd configuration in $RSPAMD_LOCAL_D matches the repository ($n files)"
     fi
 }
 

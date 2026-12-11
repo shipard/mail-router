@@ -1,5 +1,15 @@
-"""rspamd in front of the router (#208 D15–D22): its history for ``trace``.
+"""rspamd in front of the router (#208 D15–D22): its configuration and its
+history for ``trace``.
 
+Configuration (U31): the router owns the files of ``deploy/rspamd/local.d/``
+and nothing else. ``shpd-mail install``/``upgrade`` copy them to
+``/etc/rspamd/local.d/`` (:func:`install_files`), ``doctor`` compares them
+(:func:`compare`). Other files there and everything in ``override.d/`` belong
+to the administrator. ``antivirus.conf`` is the one file that depends on
+``config.yaml``: with ``antispam.antivirus: false`` it only says
+``enabled = false``.
+
+History (U38):
 The controller listens on ``127.0.0.1:11334``; requests from localhost need
 no password (``secure_ip``). Its history is short (``history_redis``
 ``nrows``, 200 by default) and has no Postfix queue ID (rspamd 3.8), so a
@@ -12,13 +22,95 @@ returns ``None`` and :attr:`History.error` says why.
 
 from __future__ import annotations
 
+import os
+import tempfile
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, Protocol
 
 import httpx
 
 CONTROLLER_URL = "http://127.0.0.1:11334"
+
+#: Where rspamd merges our files into its own configuration.
+TARGET_DIR = Path("/etc/rspamd/local.d")
+ANTIVIRUS_FILE = "antivirus.conf"
+_FILE_MODE = 0o644
+
+
+# ---------------------------------------------------------------------------
+# configuration files (U31)
+# ---------------------------------------------------------------------------
+
+
+def managed_names(source_dir: Path) -> list[str]:
+    """The files the router owns: exactly those in the repository."""
+    return sorted(p.name for p in Path(source_dir).iterdir() if p.is_file())
+
+
+def _antivirus_disabled(original: bytes) -> bytes:
+    """Keep the ownership comment at the top, switch the module off."""
+    header = []
+    for line in original.decode().splitlines(keepends=True):
+        if not line.startswith("#"):
+            break
+        header.append(line)
+    return ("".join(header)
+            + "\n# antispam.antivirus: false in config.yaml (#208 U34).\n"
+            + "enabled = false;\n").encode()
+
+
+def expected_files(source_dir: Path, *, antivirus: bool) -> dict[str, bytes]:
+    files = {name: (Path(source_dir) / name).read_bytes() for name in managed_names(source_dir)}
+    if not antivirus and ANTIVIRUS_FILE in files:
+        files[ANTIVIRUS_FILE] = _antivirus_disabled(files[ANTIVIRUS_FILE])
+    return files
+
+
+def compare(source_dir: Path, target_dir: Path = TARGET_DIR, *,
+            antivirus: bool) -> dict[str, str]:
+    """``ok``, ``missing`` or ``differs`` for every managed file."""
+    result = {}
+    for name, content in expected_files(source_dir, antivirus=antivirus).items():
+        try:
+            current = (Path(target_dir) / name).read_bytes()
+        except FileNotFoundError:
+            result[name] = "missing"
+            continue
+        result[name] = "ok" if current == content else "differs"
+    return result
+
+
+def install_files(source_dir: Path, target_dir: Path = TARGET_DIR, *,
+                  antivirus: bool) -> list[str]:
+    """Write the files that differ (temp file + rename); return their names."""
+    target_dir = Path(target_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    changed = []
+    for name, content in expected_files(source_dir, antivirus=antivirus).items():
+        target = target_dir / name
+        try:
+            if target.read_bytes() == content:
+                continue
+        except FileNotFoundError:
+            pass
+        fd, tmp = tempfile.mkstemp(dir=target_dir, prefix=f".{name}.")
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(content)
+            os.chmod(tmp, _FILE_MODE)
+            os.replace(tmp, target)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+        changed.append(name)
+    return changed
+
+
+# ---------------------------------------------------------------------------
+# history (U38)
+# ---------------------------------------------------------------------------
 
 #: Symbols that name a virus found by the antivirus module (antivirus.conf).
 VIRUS_SYMBOLS = ("CLAM_VIRUS",)

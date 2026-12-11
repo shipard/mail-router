@@ -72,6 +72,28 @@ class QueueConfig:
     prune_delivered_days: int = 7
 
 
+@dataclass
+class AntispamConfig:
+    """rspamd milter in front of Postfix (#208 D15, D16)."""
+
+    #: ClamAV through rspamd. Off on a small machine: antivirus.conf gets
+    #: ``enabled = false`` and clamd/freshclam leave the report and doctor.
+    antivirus: bool = True
+
+
+#: 25 MB, the Postfix ``message_size_limit`` the router sets by default.
+DEFAULT_MESSAGE_SIZE_LIMIT = 26_214_400
+
+
+@dataclass
+class PostfixConfig:
+    """Values of the Postfix keys ``shpd-mail postfix apply`` manages (D17)."""
+
+    tls_cert: Path | None = None
+    tls_key: Path | None = None
+    message_size_limit: int = DEFAULT_MESSAGE_SIZE_LIMIT
+
+
 DEFAULT_JOURNAL_DB = Path("/var/lib/shipard-mail-router/journal.db")
 
 
@@ -95,6 +117,8 @@ class Config:
     alerts: AlertsConfig = field(default_factory=AlertsConfig)
     queue: QueueConfig = field(default_factory=QueueConfig)
     journal: JournalConfig = field(default_factory=JournalConfig)
+    antispam: AntispamConfig = field(default_factory=AntispamConfig)
+    postfix: PostfixConfig = field(default_factory=PostfixConfig)
     lookup_sync: LookupSyncConfig | None = None
     report: ReportConfig | None = None
     log_level: str = "INFO"
@@ -211,6 +235,14 @@ SECTIONS: dict[str, dict[str, _Key]] = {
         "db": _str(),
         "retention_days": _int(1),
     },
+    "antispam": {
+        "antivirus": _bool(),
+    },
+    "postfix": {
+        "tls_cert": _str(),
+        "tls_key": _str(),
+        "message_size_limit": _int(1_048_576),
+    },
     "lookup_sync": {
         "url": _Key(
             lambda v: isinstance(v, str) and v.startswith(("https://", "http://")),
@@ -281,6 +313,14 @@ def validate(raw: Any, report: ConfigReport) -> None:
         if isinstance(section, dict) and "XXXX" in str(section.get("api_key", "")):
             report.warnings.append(f"{name}.api_key: template placeholder, fill in")
     _check_report_window(raw, report)
+    _check_tls_pair(raw, report)
+
+
+def _check_tls_pair(raw: dict[str, Any], report: ConfigReport) -> None:
+    """Postfix needs both files or none (then the TLS keys stay unmanaged)."""
+    postfix = raw.get("postfix") if isinstance(raw.get("postfix"), dict) else {}
+    if bool(postfix.get("tls_cert")) != bool(postfix.get("tls_key")):
+        report.errors.append("postfix.tls_cert, postfix.tls_key: set both or neither")
 
 
 def _check_retention(raw: dict[str, Any], report: ConfigReport) -> None:
@@ -317,6 +357,8 @@ def _build(raw: dict[str, Any]) -> Config:
     alerts_raw = raw.get("alerts") or {}
     queue_raw = raw.get("queue") or {}
     journal_raw = raw.get("journal") or {}
+    antispam_raw = raw.get("antispam") or {}
+    postfix_raw = raw.get("postfix") or {}
     # Optional section: absent -> None, lookup-sync refuses to run.
     # Other processes ignore it entirely.
     sync_raw = raw.get("lookup_sync") or None
@@ -352,6 +394,15 @@ def _build(raw: dict[str, Any]) -> Config:
         journal=JournalConfig(
             db=Path(journal_raw.get("db", DEFAULT_JOURNAL_DB)),
             retention_days=journal_raw.get("retention_days", JournalConfig.retention_days),
+        ),
+        antispam=AntispamConfig(
+            antivirus=antispam_raw.get("antivirus", AntispamConfig.antivirus),
+        ),
+        postfix=PostfixConfig(
+            tls_cert=Path(postfix_raw["tls_cert"]) if postfix_raw.get("tls_cert") else None,
+            tls_key=Path(postfix_raw["tls_key"]) if postfix_raw.get("tls_key") else None,
+            message_size_limit=postfix_raw.get("message_size_limit",
+                                               DEFAULT_MESSAGE_SIZE_LIMIT),
         ),
         lookup_sync=LookupSyncConfig(
             url=sync_raw["url"],

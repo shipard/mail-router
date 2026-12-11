@@ -17,3 +17,18 @@ postfix
 
 # manual queue inspection from docs/operations.md
 sqlite3
+
+# Antispam and antivirus in front of the router (#208 D15–D16): rspamd as
+# a Postfix milter, its Redis, a local resolver for RBL lookups and ClamAV.
+# Distribution packages, not the rspamd repository.
+rspamd
+redis-server
+unbound
+clamav-daemon
+clamav-freshclam
+
+# TLS certificate of the machine name (docs/operations.md → TLS)
+certbot
+
+# dig for the DNS checks of `shpd-mail doctor`
+bind9-dnsutils

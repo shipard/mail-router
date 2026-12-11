@@ -34,6 +34,22 @@ journal:
   db:             /var/lib/shipard-mail-router/journal.db
   retention_days: 30
 
+# Antispam in front of Postfix: rspamd as a milter (#208 D15, D16).
+antispam:
+  # ClamAV through rspamd — about 1 GB of RAM. false on a small machine:
+  # `shpd-mail install` writes antivirus.conf with enabled = false and stops
+  # clamd and freshclam; report and doctor then leave them out.
+  antivirus: true
+
+# Values of the Postfix keys `shpd-mail postfix check|apply` manages
+# (#208 D17). The list of domains comes from the lookup, not from here.
+postfix:
+  message_size_limit: 26214400   # bytes, 25 MB
+  # Certificate of the machine name (docs/operations.md → TLS). Without
+  # both keys the TLS settings of main.cf stay as they are.
+  #tls_cert: /etc/letsencrypt/live/mail.example.com/fullchain.pem
+  #tls_key:  /etc/letsencrypt/live/mail.example.com/privkey.pem
+
 lookup_file:   /etc/shipard-mail-router/lookup.json
 lookup_reload: true
 

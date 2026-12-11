@@ -191,3 +191,35 @@ def test_report_placeholder_key_is_a_warning(tmp_path: Path) -> None:
     report = check(_write(tmp_path, data))
     assert report.errors == []
     assert "report.api_key: template placeholder, fill in" in report.warnings
+
+
+def test_antispam_and_postfix_defaults(tmp_path: Path) -> None:
+    config = Config.load(_write(tmp_path, MINIMAL))
+    assert config.antispam.antivirus is True
+    assert config.postfix.message_size_limit == 26_214_400
+    assert config.postfix.tls_cert is None and config.postfix.tls_key is None
+
+
+def test_antispam_and_postfix_overrides(tmp_path: Path) -> None:
+    config = Config.load(_write(tmp_path, {
+        **MINIMAL,
+        "antispam": {"antivirus": False},
+        "postfix": {"tls_cert": "/etc/ssl/c.pem", "tls_key": "/etc/ssl/k.pem",
+                    "message_size_limit": 52_428_800},
+    }))
+    assert config.antispam.antivirus is False
+    assert config.postfix.tls_cert == Path("/etc/ssl/c.pem")
+    assert config.postfix.tls_key == Path("/etc/ssl/k.pem")
+    assert config.postfix.message_size_limit == 52_428_800
+
+
+def test_postfix_section_errors(tmp_path: Path) -> None:
+    report = check(_write(tmp_path, {
+        **MINIMAL,
+        "antispam": {"antivirus": "yes"},
+        "postfix": {"tls_cert": "/etc/ssl/c.pem", "message_size_limit": 1000},
+    }))
+    assert report.config is None
+    assert "postfix.tls_cert, postfix.tls_key: set both or neither" in report.errors
+    assert any(e.startswith("postfix.message_size_limit:") for e in report.errors)
+    assert any(e.startswith("antispam.antivirus:") for e in report.errors)
