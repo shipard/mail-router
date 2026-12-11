@@ -194,7 +194,9 @@ kterém běžela instalace z etapy 1 (`b594129`):
   schématu obou databází.
 - **U13:** viz `docs/architecture.md` → Propojení verdiktu a zprávy —
   hypotéza sedí (prázdný `queue_id` u prvního RCPT, společné `instance`,
-  queue ID v hlavičce `Received:`).
+  queue ID v hlavičce `Received:`). Důsledek: zpráva pro jediného
+  příjemce se s verdiktem páruje vždy odhadem (±2 min); přesně by šlo
+  jen s druhým dotazem na policy ve fázi DATA (úprava `main.cf`).
 - **Scénáře:** zpráva na existující adresu → `trace` ukáže verdikt,
   doručení a id ve zdroji dat; neexistující zdroj dat → `REJECT
   unknown_data_source`; cizí doména → jen `trace --postfix` (`Relay access
@@ -215,6 +217,10 @@ kterém běžela instalace z etapy 1 (`b594129`):
   řádky seskupí podle queue ID; popsané v architektuře a runbooku.
 - Policy otevírá `journal.db` hned při startu (dřív až s prvním
   verdiktem), aby ho `doctor` po upgradu viděl.
+- `trace` u zprávy pro jednoho příjemce vypsal verdikt a doručení jako
+  dvě transakce — teď jedna, označená jako odhad. Ověřeno druhým
+  upgradem (`98d8790` → `342567b` a dál), který už běžel z nového
+  skriptu včetně kroku `schema-migrate`.
 
 **Nalezeno, mimo rozsah:** `systemctl stop shipard-mail-router-worker`
 zastaví celý router včetně příjmu — target má na službu `Requires=`

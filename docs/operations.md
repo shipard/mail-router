@@ -106,7 +106,7 @@ Jak číst:
 | `OK`, `queue #… pending` | čeká na další pokus | řádek `attempt` ukáže chybu; `next attempt` kdy |
 | `OK`, `queue #… dead_letter` | doručení vzdáno | [Dead-letter replay](#dead-letter-replay) |
 | `OK`, `not in the queue` | policy přijala, receiver zprávu nemá (zatím nedoručil Postfix, nebo už je smazaná úklidem) | `shpd-mail logs --postfix` |
-| `(estimate: …)` | verdikt a zprávu nespojilo queue ID, jen odesílatel, příjemce a čas | ověř Message-ID přes `queue show` |
+| `(estimate: …)` | verdikt a zprávu nespojilo queue ID, jen odesílatel, příjemce a čas — u zprávy pro jednoho příjemce vždy (policy queue ID nedostane) | běžné; při pochybnosti porovnej Message-ID přes `queue show` |
 | `client ? (no policy verdict)` | zpráva přišla z `mynetworks` (localhost), Postfix se policy neptal | v pořádku u lokálních testů; jinak `shpd-mail logs` (`journal_write_failed`) |
 | `nothing for …` | router o zprávě neví | `--postfix` níže |
 

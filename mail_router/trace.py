@@ -273,6 +273,7 @@ def trace(
 
     transactions: list[Transaction] = []
     used_rows: set[int] = set()
+    claimed_qids = {v["queue_id"] for v in verdicts.values() if v["queue_id"]}
     for group in groups.values():
         first = group[0]
         qid = instance_qid.get(first["instance"] or "") or first["queue_id"]
@@ -281,10 +282,11 @@ def trace(
                          client_name=first["client_name"], postfix_queue_id=qid)
         for v in group:
             d = Delivery(recipient=v["recipient"] or "", verdict=_verdict_dict(v))
-            match = _match_row(rows, used_rows, v, qid)
+            match = _match_row(rows, used_rows, v, qid, claimed_qids)
             if match is not None:
                 row, d.link = match
                 d.queue = _queue_dict(row, _attempts(queue_conn, row["id"]))
+                tx.postfix_queue_id = tx.postfix_queue_id or row["postfix_queue_id"]
             tx.deliveries.append(d)
         transactions.append(tx)
 
@@ -330,9 +332,17 @@ def _attempts(conn: sqlite3.Connection, item_id: int) -> list[sqlite3.Row]:
 
 def _match_row(
     rows: dict[int, sqlite3.Row], used: set[int], verdict: sqlite3.Row, qid: str | None,
+    claimed_qids: set[str],
 ) -> tuple[sqlite3.Row, str] | None:
     """The queue row of one verdict: same queue ID and recipient; failing
-    that, same sender and recipient within the pairing window (estimate)."""
+    that, same sender and recipient within the pairing window (estimate).
+
+    A transaction with a single RCPT never gives the policy server a queue
+    ID (Postfix opens the queue file only after it), so its verdict can only
+    be paired by estimate — with a row that has a queue ID no other verdict
+    claims. A transaction that has a queue ID pairs by estimate only with
+    rows that have none (mail received before schema version 2).
+    """
     if verdict["verdict"] != "ok":
         return None
     rcpt = (verdict["recipient"] or "").lower()
@@ -345,8 +355,10 @@ def _match_row(
                 return r, "queue_id"
     vts = _ts(verdict["ts"])
     for r in candidates:
-        if (not r["postfix_queue_id"]
-                and (r["sender_email"] or "").lower() == (verdict["sender"] or "").lower()
+        row_qid = r["postfix_queue_id"]
+        if row_qid and (qid or row_qid in claimed_qids):
+            continue
+        if ((r["sender_email"] or "").lower() == (verdict["sender"] or "").lower()
                 and abs(_ts(r["received_at"]) - vts) <= PAIRING_WINDOW):
             used.add(r["id"])
             return r, "estimate"
@@ -380,10 +392,11 @@ def _find_verdict(
         """
         SELECT * FROM rcpt_verdicts
         WHERE lower(recipient)=? AND lower(sender)=? AND verdict='ok' AND ts BETWEEN ? AND ?
+          AND (queue_id IS NULL OR queue_id=?)
         ORDER BY abs(julianday(ts) - julianday(?)) LIMIT 1
         """,
         (rcpt, (row["sender_email"] or "").lower(), utc_ts(received - PAIRING_WINDOW),
-         utc_ts(received + PAIRING_WINDOW), row["received_at"]),
+         utc_ts(received + PAIRING_WINDOW), row["postfix_queue_id"] or "", row["received_at"]),
     ).fetchone()
     return (v, "estimate") if v is not None else (None, None)
 
@@ -454,5 +467,5 @@ def _format_delivery(d: Delivery) -> list[str]:
         out.append(f"      last error: {q['last_error']}")
     if d.link == "estimate":
         out.append("      (estimate: paired by sender, recipient and time ±2 min — "
-                   "no Postfix queue ID)")
+                   "the policy verdict has no Postfix queue ID)")
     return out

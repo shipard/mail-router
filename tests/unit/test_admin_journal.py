@@ -385,3 +385,37 @@ def test_trace_groups_rows_without_verdict_by_queue_id(env, capsys):
     out = capsys.readouterr().out
     assert "client ? (no policy verdict)" in out
     assert "+00:00" not in out
+
+
+def test_trace_single_recipient_pairs_by_estimate(env, capsys):
+    """One RCPT: the policy server never sees the queue ID, the queue row
+    has it from the Received header → one transaction, link = estimate."""
+    t = ago(minutes=3)
+    write_verdicts(env, verdict(t, "firma-xyz@shipard.email", instance="solo", queue_id=None))
+    q = Queue(env["queue"])
+    _enqueue(q, "firma-xyz@shipard.email", key="k", qid="3FD86A362",
+             received=t + timedelta(seconds=3))
+    q.close()
+    [tx] = trace_json(env, capsys, "firma-xyz@shipard.email")
+    [d] = tx["deliveries"]
+    assert d["link"] == "estimate" and d["queue"]["postfix_queue_id"] == "3FD86A362"
+    assert tx["postfix_queue_id"] == "3FD86A362"
+
+
+def test_trace_estimate_never_steals_a_claimed_row(env, capsys):
+    """A row whose queue ID belongs to another transaction is not paired
+    with a verdict that has no queue ID."""
+    t = ago(minutes=3)
+    write_verdicts(
+        env,
+        verdict(t, "firma-xyz@shipard.email", instance="solo", queue_id=None),
+        verdict(t, "firma-xyz@shipard.email", instance="other", queue_id=None),
+        verdict(t, "firma-xyz+faktury@shipard.email", instance="other", queue_id="AAAAAA1"),
+    )
+    q = Queue(env["queue"])
+    _enqueue(q, "firma-xyz@shipard.email", key="k1", qid="AAAAAA1", received=t)
+    q.close()
+    result = trace_json(env, capsys, "firma-xyz@shipard.email")
+    by_instance = {tx["deliveries"][0]["verdict"]["instance"]: tx for tx in result}
+    assert by_instance["other"]["deliveries"][0]["link"] == "queue_id"
+    assert by_instance["solo"]["deliveries"][0]["queue"] is None

@@ -165,9 +165,15 @@ Klíčem je **queue ID Postfixu**:
   Když nejvyšší `Received:` není od Postfixu (např. jiný filtr před
   routerem), queue ID je `NULL`.
 
-Kde ID chybí (zpráva bez Postfixové hlavičky, verdikty z doby před
-upgradem), `trace` páruje podle odesílatele, příjemce a času (±2 min)
-a výsledek označí jako odhad.
+**Zpráva pro jediného příjemce** (nejčastější případ) proto queue ID
+v policy nemá vůbec — není žádný další RCPT, který by ho přinesl.
+Takovou zprávu, a obecně každou, kde ID na jedné ze stran chybí (zpráva
+bez Postfixové hlavičky, verdikty z doby před upgradem), `trace` páruje
+podle odesílatele, příjemce a času (±2 min) a výsledek označí jako odhad.
+Řádek fronty, jehož queue ID patří jiné transakci, se odhadem nepřiřadí.
+Přesné spojení i pro jednoho příjemce by vyžadovalo druhý dotaz na
+policy ve fázi DATA (`smtpd_data_restrictions`, tam `queue_id` už je)
+— úprava `main.cf`, mimo etapu 2.
 
 Ověřeno na Postfixu 3.10.6 (Ubuntu 26.04 LTS, 2026-12-11): zpráva pro
 tři příjemce → tři verdikty se stejným `instance`, `queue_id` prázdné
