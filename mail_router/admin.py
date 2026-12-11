@@ -9,7 +9,6 @@ Tokens are never printed in full (:func:`mask_token`).
 from __future__ import annotations
 
 import argparse
-import contextlib
 import json
 import logging
 import logging.handlers
@@ -30,12 +29,13 @@ from .config import DEFAULT_CONFIG_PATH, Config, ConfigError, check
 from .journal import Journal
 from .logging_setup import JsonFormatter
 from .logging_setup import configure as configure_logging
-from .lookup import LookupTable, lookup_problems
+from .lookup import LookupTable
 from .models import QueueItem
 from .policy import evaluate
 from .queue import Queue
 from .schema import inspect
 from .stats import COUNTERS, daily_counts, totals
+from .status import lookup_file_report, lookup_status, queue_summary
 from .trace import format_text, parse_since, trace
 
 log = logging.getLogger("mail_router.admin")
@@ -71,32 +71,13 @@ def _load(path: Path) -> Config:
 # ---------------------------------------------------------------------------
 
 
-def _lookup_report(path: Path) -> dict[str, Any]:
-    report: dict[str, Any] = {"path": str(path), "errors": [], "warnings": []}
-    try:
-        raw = json.loads(path.read_text())
-    except OSError as exc:
-        report["errors"].append(f"cannot read file: {exc.strerror or exc}")
-        return report
-    except json.JSONDecodeError as exc:
-        report["errors"].append(f"invalid JSON: {exc}")
-        return report
-    errors, warnings = lookup_problems(raw)
-    report["errors"] += errors
-    report["warnings"] += warnings
-    if not errors:
-        report["hosts"] = raw["hosts"]
-        report["ds_count"] = len(raw["data_sources"])
-    return report
-
-
 def cmd_config_check(args: argparse.Namespace) -> int:
     cfg = check(args.config)
     result: dict[str, Any] = {
         "config": {"path": cfg.path, "errors": cfg.errors, "warnings": cfg.warnings},
     }
     if cfg.config is not None:
-        result["lookup"] = _lookup_report(cfg.config.lookup_file)
+        result["lookup"] = lookup_file_report(cfg.config.lookup_file)
     ok = not cfg.errors and not result.get("lookup", {}).get("errors")
     result["ok"] = ok
 
@@ -128,12 +109,9 @@ def cmd_config_check(args: argparse.Namespace) -> int:
 def _queue_summary(config: Config) -> dict[str, Any]:
     queue = Queue(config.queue_db)
     try:
-        counts = queue.stats()
-        health = queue.health()
+        return queue_summary(queue)
     finally:
         queue.close()
-    states = ("pending", "in_flight", "delivered", "dead_letter")
-    return {**{s: counts.get(s, 0) for s in states}, **health}
 
 
 def _age(seconds: int | None) -> str:
@@ -195,33 +173,12 @@ def cmd_stats(args: argparse.Namespace) -> int:
     return 0
 
 
-def _lookup_status(config: Config) -> dict[str, Any]:
-    path = config.lookup_file
-    report = _lookup_report(path)
-    data: dict[str, Any] = {
-        "path": str(path),
-        "valid": not report["errors"],
-        "errors": report["errors"],
-        "warnings": report["warnings"],
-        "hosts": report.get("hosts", []),
-        "ds_count": report.get("ds_count", 0),
-        "mtime": None,
-        "etag": None,
-        "sync_configured": config.lookup_sync is not None,
-    }
-    with contextlib.suppress(OSError):
-        data["mtime"] = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC).isoformat()
-    with contextlib.suppress(OSError):
-        data["etag"] = Path(str(path) + ".etag").read_text().strip() or None
-    return data
-
-
 def cmd_status_data(args: argparse.Namespace) -> int:
     config = _load(args.config)
     _print_json({
         "version": __version__,
         "queue": _queue_summary(config),
-        "lookup": _lookup_status(config),
+        "lookup": lookup_status(config),
     })
     return 0
 
