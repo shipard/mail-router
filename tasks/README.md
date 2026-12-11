@@ -16,13 +16,15 @@ navazují.
 
 ## Stav
 
-Celkem 3 tasků: **hotovo** 3.
+Celkem 4 tasků: **naplánováno** 1 · **hotovo** 3.
 
 Zdroj pravdy je řádek `**Stav:**` v hlavičce každého tasku; tato
 tabulka je generovaná (`scripts/tasks-index.py`). Hotové tasky se
 nevypisují — níže je jen to, co není dokončené.
 
-Všechny tasky jsou hotové.
+| Task | Stav | Poznámka |
+|------|------|----------|
+| `systemd-target-wants.md` | naplánováno | nález z ověření etapy 2 |
 
 <!-- STAV:END -->
 
@@ -33,6 +35,7 @@ Všechny tasky jsou hotové.
 | [`phase1.md`](phase1.md) | MVP: policy, receiver, worker, SQLite fronta |
 | [`standard-compliance.md`](standard-compliance.md) | #208 etapa 1 — soulad se standardem, CLI `shpd-mail` |
 | [`receipt-journal.md`](receipt-journal.md) | #208 etapa 2 — deník příjmu, `trace`, verby fronty (D3) |
+| [`systemd-target-wants.md`](systemd-target-wants.md) | zastavení workeru nesmí zastavit příjem (`Wants=` v targetu) |
 
 ---
 
