@@ -120,8 +120,8 @@ sudo shpd-mail doctor
 ```
 
 Starší unity bez `RuntimeDirectoryPreserve=` opraví
-`sudo shpd-mail upgrade --full` (při tomto restartu ještě mount spadne —
-po něm jednou projdi fix výše).
+`sudo shpd-mail upgrade` (nebo `--full`): unity se nahrají a
+`daemon-reload` proběhne před restartem, takže adresář přežije už ten.
 
 **Prevence:** nespouštět `mount -a` přes běžící služby. `shpd-mail install`
 připojuje jen jednu cestu a jen když připojená není (`mountpoint -q`),
