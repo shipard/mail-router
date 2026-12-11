@@ -145,6 +145,16 @@ sudo shpd-mail upgrade --dry-run
 Instalace a upgrade jen z klonu v `/opt/shipard-mail-router/src`. Ověřovat
 na čistém kontejneru Ubuntu 26.04 LTS, nikdy na stroji s reálnou poštou.
 
+### Testovací server a zdroj dat — `CLAUDE.local.md`
+
+**Na začátku session přečti `CLAUDE.local.md` v kořeni checkoutu, pokud
+existuje.** Je negitovaný (vzor `CLAUDE.local.example.md`) a popisuje stroj
+vývojáře: kde je testovací server pro ověření (instalace, upgrade,
+Postfix, `shpd-mail`) a který zdroj dat s třídou `free` smíš použít pro
+zkoušky doručení. Ověření z „Hotovo když“ tasku na něm dělej sám, bez
+ptaní. Když soubor chybí, ověření na serveru vynech a řekni to.
+Konkrétní adresy strojů a id zdrojů dat do commitovaných souborů nepiš.
+
 ## Otevřené úkoly
 
 `tasks/` — pořadí etap podle #208 D8:

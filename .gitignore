@@ -19,3 +19,8 @@ htmlcov/
 .envrc
 .idea/
 .vscode/
+
+# Osobní nastavení stroje a Claude Code — negitované
+/CLAUDE.local.md
+/.claude/settings.local.json
+/.claude/worktrees/
