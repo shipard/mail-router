@@ -16,13 +16,15 @@ navazují.
 
 ## Stav
 
-Celkem 5 tasků: **hotovo** 5.
+Celkem 6 tasků: **naplánováno** 1 · **hotovo** 5.
 
 Zdroj pravdy je řádek `**Stav:**` v hlavičce každého tasku; tato
 tabulka je generovaná (`scripts/tasks-index.py`). Hotové tasky se
 nevypisují — níže je jen to, co není dokončené.
 
-Všechny tasky jsou hotové.
+| Task | Stav | Poznámka |
+|------|------|----------|
+| `antispam-postfix.md` | naplánováno | #208 D15–D22 |
 
 <!-- STAV:END -->
 
@@ -35,6 +37,7 @@ Všechny tasky jsou hotové.
 | [`receipt-journal.md`](receipt-journal.md) | #208 etapa 2 — deník příjmu, `trace`, verby fronty (D3) |
 | [`systemd-target-wants.md`](systemd-target-wants.md) | zastavení workeru nesmí zastavit příjem (`Wants=` v targetu) |
 | [`hosting-report.md`](hosting-report.md) | #208 etapa 3 — report stavu a denních počtů do hostingu (D9–D14) |
+| [`antispam-postfix.md`](antispam-postfix.md) | #208 etapa 4 — rspamd a ClamAV, `shpd-mail postfix check\|apply`, policy ve fázi DATA, TLS a DNS v `doctor` (D15–D22) |
 
 ---
 
