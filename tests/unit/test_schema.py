@@ -1,0 +1,176 @@
+import multiprocessing
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from mail_router import journal, queue
+from mail_router.journal import Journal
+from mail_router.queue import Queue
+from mail_router.schema import SchemaTooNew, inspect
+
+# The queue schema exactly as releases before #208 etapa 2 created it
+# (executescript, no user_version).
+V1_SCHEMA = """
+CREATE TABLE IF NOT EXISTS queue (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    state                TEXT    NOT NULL DEFAULT 'pending'
+                              CHECK(state IN ('pending','in_flight','delivered','dead_letter')),
+    received_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    sender_email         TEXT    NOT NULL,
+    recipient_email      TEXT    NOT NULL,
+    ds_id                TEXT    NOT NULL,
+    mailbox              TEXT,
+    idempotency_key      TEXT    NOT NULL,
+    raw_eml              BLOB    NOT NULL,
+    attempt_count        INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at      TIMESTAMP,
+    last_error           TEXT,
+    delivered_at         TIMESTAMP,
+    delivered_message_id TEXT,
+    dead_letter_reason   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_state_next_attempt ON queue(state, next_attempt_at);
+CREATE UNIQUE INDEX IF NOT EXISTS unq_idempotency ON queue(idempotency_key);
+CREATE INDEX IF NOT EXISTS idx_ds_id ON queue(ds_id);
+"""
+
+
+def _make_v1(path: Path) -> None:
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.executescript(V1_SCHEMA)
+    conn.executemany(
+        "INSERT INTO queue (state, received_at, sender_email, recipient_email, ds_id,"
+        " mailbox, idempotency_key, raw_eml, attempt_count, last_error)"
+        " VALUES (?, '2026-12-01 10:00:00', 'alice@example.com', ?, 'firma-xyz', ?, ?, ?, ?, ?)",
+        [
+            ("pending", "firma-xyz@shipard.email", None, "k1", b"eml-1", 0, None),
+            ("dead_letter", "firma-xyz+faktury@shipard.email", "faktury", "k2", b"eml-2", 4,
+             "HTTP 401"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+
+def _columns(path: Path, table: str) -> set[str]:
+    conn = sqlite3.connect(path)
+    try:
+        return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    finally:
+        conn.close()
+
+
+def _version(path: Path) -> int:
+    conn = sqlite3.connect(path)
+    try:
+        return conn.execute("PRAGMA user_version").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def test_fresh_queue_gets_current_version(tmp_path: Path):
+    q = Queue(tmp_path / "q.db")
+    q.close()
+    assert _version(tmp_path / "q.db") == queue.SCHEMA_VERSION == 2
+    assert {"message_id", "size", "postfix_queue_id", "picked_at",
+            "content_pruned_at"} <= _columns(tmp_path / "q.db", "queue")
+    assert "outcome" in _columns(tmp_path / "q.db", "attempts")
+
+
+def test_v1_queue_is_migrated_with_data_kept(tmp_path: Path):
+    path = tmp_path / "q.db"
+    _make_v1(path)
+    assert _version(path) == 0
+
+    q = Queue(path)
+    items = list(q.iter_all())
+    q.close()
+
+    assert _version(path) == 2
+    assert [(i.idempotency_key, i.state, i.raw_eml, i.attempt_count) for i in items] == [
+        ("k1", "pending", b"eml-1", 0),
+        ("k2", "dead_letter", b"eml-2", 4),
+    ]
+    assert items[1].mailbox == "faktury"
+    assert items[1].last_error == "HTTP 401"
+    for item in items:
+        assert item.message_id is None
+        assert item.size is None
+        assert item.postfix_queue_id is None
+        assert item.picked_at is None
+        assert item.content_pruned_at is None
+
+
+def test_second_open_changes_nothing(tmp_path: Path):
+    path = tmp_path / "q.db"
+    _make_v1(path)
+    Queue(path).close()
+    conn = sqlite3.connect(path)
+    schema_before = conn.execute("SELECT sql FROM sqlite_master ORDER BY name").fetchall()
+    conn.close()
+    Queue(path).close()
+    conn = sqlite3.connect(path)
+    schema_after = conn.execute("SELECT sql FROM sqlite_master ORDER BY name").fetchall()
+    conn.close()
+    assert schema_before == schema_after
+    assert _version(path) == 2
+
+
+def _open_queue(path: str, barrier) -> None:  # runs in a child process
+    barrier.wait()
+    Queue(path).close()
+
+
+def test_concurrent_open_from_two_processes(tmp_path: Path):
+    path = tmp_path / "q.db"
+    _make_v1(path)
+    ctx = multiprocessing.get_context("spawn")
+    barrier = ctx.Barrier(3)
+    procs = [ctx.Process(target=_open_queue, args=(str(path), barrier)) for _ in range(3)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=60)
+    assert [p.exitcode for p in procs] == [0, 0, 0]
+    assert _version(path) == 2
+    q = Queue(path)
+    assert len(list(q.iter_all())) == 2
+    q.close()
+
+
+def test_newer_database_is_refused(tmp_path: Path):
+    path = tmp_path / "q.db"
+    Queue(path).close()
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA user_version=99")
+    conn.close()
+    with pytest.raises(SchemaTooNew) as exc:
+        Queue(path)
+    assert exc.value.found == 99
+    assert exc.value.known == queue.SCHEMA_VERSION
+
+
+def test_journal_created_and_versioned(tmp_path: Path):
+    path = tmp_path / "journal.db"
+    Journal(path).close()
+    assert _version(path) == journal.SCHEMA_VERSION == 1
+    assert {"ts", "instance", "queue_id", "client_address", "verdict",
+            "reason"} <= _columns(path, "rcpt_verdicts")
+
+
+def test_inspect_never_creates_or_migrates(tmp_path: Path):
+    missing = tmp_path / "missing.db"
+    assert inspect(missing, known=2)["state"] == "missing"
+    assert not missing.exists()
+
+    path = tmp_path / "q.db"
+    _make_v1(path)
+    info = inspect(path, known=queue.SCHEMA_VERSION)
+    assert (info["state"], info["version"]) == ("old", 0)
+    assert _version(path) == 0
+
+    Queue(path).close()
+    assert inspect(path, known=queue.SCHEMA_VERSION)["state"] == "current"
+    assert inspect(path, known=1)["state"] == "too_new"

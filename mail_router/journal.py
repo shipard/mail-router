@@ -1,0 +1,215 @@
+"""Receipt journal (#208 D3): what the policy server decided about each RCPT.
+
+Lives in its own database (``journal.db``) so that the policy server never
+waits for the queue lock (U9). The policy server keeps verdicts in memory
+(:class:`JournalBuffer`) and a background task writes them in batches; a
+failed write is logged as ``journal_write_failed`` and the batch dropped —
+it never changes or delays a verdict.
+
+No subject and no message content are stored (U10).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import sqlite3
+import threading
+from collections import deque
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import astuple, dataclass, field, fields
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from .schema import Migration, connect, migrate
+
+log = logging.getLogger(__name__)
+
+MIGRATIONS: list[Migration] = [
+    (
+        """
+        CREATE TABLE IF NOT EXISTS rcpt_verdicts (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts             TIMESTAMP NOT NULL,
+            instance       TEXT,
+            queue_id       TEXT,
+            client_address TEXT,
+            client_name    TEXT,
+            helo_name      TEXT,
+            sender         TEXT,
+            recipient      TEXT,
+            ds_id          TEXT,
+            mailbox        TEXT,
+            verdict        TEXT NOT NULL CHECK(verdict IN ('ok','reject','defer')),
+            reason         TEXT
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_verdicts_ts ON rcpt_verdicts(ts)",
+        "CREATE INDEX IF NOT EXISTS idx_verdicts_recipient ON rcpt_verdicts(recipient)",
+        "CREATE INDEX IF NOT EXISTS idx_verdicts_sender ON rcpt_verdicts(sender)",
+        "CREATE INDEX IF NOT EXISTS idx_verdicts_ds ON rcpt_verdicts(ds_id, ts)",
+        "CREATE INDEX IF NOT EXISTS idx_verdicts_queue_id ON rcpt_verdicts(queue_id)",
+        "CREATE INDEX IF NOT EXISTS idx_verdicts_client ON rcpt_verdicts(client_address)",
+        "CREATE INDEX IF NOT EXISTS idx_verdicts_instance ON rcpt_verdicts(instance)",
+    ),
+]
+
+SCHEMA_VERSION = len(MIGRATIONS)
+
+
+def utc_ts(dt: datetime | None = None) -> str:
+    """The timestamp format of both databases: naive UTC, seconds."""
+    dt = (dt or datetime.now(UTC)).astimezone(UTC)
+    return dt.replace(tzinfo=None, microsecond=0).isoformat(sep=" ")
+
+
+@dataclass(frozen=True)
+class VerdictRecord:
+    """One row of ``rcpt_verdicts`` (U10). Field order = column order."""
+
+    ts: str
+    instance: str | None
+    queue_id: str | None
+    client_address: str | None
+    client_name: str | None
+    helo_name: str | None
+    sender: str | None
+    recipient: str | None
+    ds_id: str | None
+    mailbox: str | None
+    verdict: str  # ok | reject | defer
+    reason: str | None
+
+
+_COLUMNS = [f.name for f in fields(VerdictRecord)]
+_INSERT = (
+    f"INSERT INTO rcpt_verdicts ({', '.join(_COLUMNS)}) "
+    f"VALUES ({', '.join('?' * len(_COLUMNS))})"
+)
+
+
+class Journal:
+    """``journal.db`` connection: batch insert, prune. Not thread-safe by
+    itself; :class:`JournalBuffer` serialises writes."""
+
+    def __init__(self, path: str | Path, *, timeout: float = 30.0) -> None:
+        self.path = Path(path)
+        self._conn = connect(self.path, timeout=timeout)
+        try:
+            self.schema_version = migrate(self._conn, MIGRATIONS, name="journal.db")
+        except BaseException:
+            self._conn.close()
+            raise
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        return self._conn
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def write(self, records: Sequence[VerdictRecord]) -> None:
+        if not records:
+            return
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.executemany(_INSERT, [astuple(r) for r in records])
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def prune(self, retention_days: int, *, now: datetime | None = None) -> int:
+        cutoff = utc_ts((now or datetime.now(UTC)) - timedelta(days=retention_days))
+        cur = self._conn.execute("DELETE FROM rcpt_verdicts WHERE ts < ?", (cutoff,))
+        return cur.rowcount or 0
+
+
+@dataclass
+class _Stats:
+    written: int = 0
+    dropped: int = 0
+    failures: int = 0
+
+
+@dataclass
+class JournalBuffer:
+    """In-memory buffer between the policy server and ``journal.db`` (U9).
+
+    :meth:`record` is synchronous and O(1): the verdict path never awaits
+    anything journal-related. :meth:`run` flushes every ``interval`` seconds
+    or as soon as ``batch_size`` records wait; the SQLite write runs in a
+    worker thread, so a stuck disk blocks only that thread. While a write
+    hangs, at most ``max_pending`` records are kept; older ones are dropped
+    and counted. Any failure → ``journal_write_failed`` and the batch is gone.
+    """
+
+    open_journal: Callable[[], Journal]
+    interval: float = 1.0
+    batch_size: int = 100
+    max_pending: int = 10_000
+    stats: _Stats = field(default_factory=_Stats)
+
+    def __post_init__(self) -> None:
+        self._pending: deque[VerdictRecord] = deque()
+        self._wakeup = asyncio.Event()
+        self._journal: Journal | None = None
+        self._write_lock = threading.Lock()
+
+    def record(self, rec: VerdictRecord) -> None:
+        if len(self._pending) >= self.max_pending:
+            self._pending.popleft()
+            self.stats.dropped += 1
+        self._pending.append(rec)
+        if len(self._pending) >= self.batch_size:
+            self._wakeup.set()
+
+    @property
+    def pending(self) -> int:
+        return len(self._pending)
+
+    async def run(self, stop: asyncio.Event) -> None:
+        """Flush loop; returns after a final flush once ``stop`` is set."""
+        while not stop.is_set():
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._wakeup.wait(), timeout=self.interval)
+            self._wakeup.clear()
+            await self.flush()
+        await self.flush()
+
+    async def flush(self) -> None:
+        dropped, self.stats.dropped = self.stats.dropped, 0
+        if dropped:
+            log.error("journal_write_failed",
+                      extra={"dropped": dropped, "err": "buffer full, write too slow"})
+        if not self._pending:
+            return
+        batch = list(self._pending)
+        self._pending.clear()
+        try:
+            await asyncio.to_thread(self._write, batch)
+        except Exception as exc:  # noqa: BLE001 - a journal error never reaches the verdict
+            self.stats.failures += 1
+            log.error("journal_write_failed",
+                      extra={"dropped": len(batch), "err": f"{type(exc).__name__}: {exc}"})
+            self._reset()
+        else:
+            self.stats.written += len(batch)
+
+    def _write(self, batch: Iterable[VerdictRecord]) -> None:
+        with self._write_lock:
+            if self._journal is None:
+                self._journal = self.open_journal()
+            self._journal.write(list(batch))
+
+    def _reset(self) -> None:
+        """Reopen on the next write (the file may have been replaced)."""
+        with self._write_lock:
+            if self._journal is not None:
+                with contextlib.suppress(Exception):
+                    self._journal.close()
+                self._journal = None
+
+    def close(self) -> None:
+        self._reset()

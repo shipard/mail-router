@@ -8,33 +8,69 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from .models import QueueItem
+from .schema import Migration, connect, migrate
 
 log = logging.getLogger(__name__)
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS queue (
-    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
-    state                TEXT    NOT NULL DEFAULT 'pending'
-                              CHECK(state IN ('pending','in_flight','delivered','dead_letter')),
-    received_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    sender_email         TEXT    NOT NULL,
-    recipient_email      TEXT    NOT NULL,
-    ds_id                TEXT    NOT NULL,
-    mailbox              TEXT,
-    idempotency_key      TEXT    NOT NULL,
-    raw_eml              BLOB    NOT NULL,
-    attempt_count        INTEGER NOT NULL DEFAULT 0,
-    next_attempt_at      TIMESTAMP,
-    last_error           TEXT,
-    delivered_at         TIMESTAMP,
-    delivered_message_id TEXT,
-    dead_letter_reason   TEXT
-);
+#: Version 1 = the schema before versioning (``IF NOT EXISTS``: a no-op on a
+#: database created by an older release). Version 2 = #208 U11: metadata
+#: columns and the history of delivery attempts.
+MIGRATIONS: list[Migration] = [
+    (
+        """
+        CREATE TABLE IF NOT EXISTS queue (
+            id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+            state                TEXT    NOT NULL DEFAULT 'pending'
+                                      CHECK(state IN ('pending','in_flight','delivered','dead_letter')),
+            received_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            sender_email         TEXT    NOT NULL,
+            recipient_email      TEXT    NOT NULL,
+            ds_id                TEXT    NOT NULL,
+            mailbox              TEXT,
+            idempotency_key      TEXT    NOT NULL,
+            raw_eml              BLOB    NOT NULL,
+            attempt_count        INTEGER NOT NULL DEFAULT 0,
+            next_attempt_at      TIMESTAMP,
+            last_error           TEXT,
+            delivered_at         TIMESTAMP,
+            delivered_message_id TEXT,
+            dead_letter_reason   TEXT
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_state_next_attempt ON queue(state, next_attempt_at)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS unq_idempotency ON queue(idempotency_key)",
+        "CREATE INDEX IF NOT EXISTS idx_ds_id ON queue(ds_id)",
+    ),
+    (
+        "ALTER TABLE queue ADD COLUMN message_id TEXT",
+        "ALTER TABLE queue ADD COLUMN size INTEGER",
+        "ALTER TABLE queue ADD COLUMN postfix_queue_id TEXT",
+        "ALTER TABLE queue ADD COLUMN picked_at TIMESTAMP",
+        "ALTER TABLE queue ADD COLUMN content_pruned_at TIMESTAMP",
+        "CREATE INDEX idx_queue_received ON queue(received_at)",
+        "CREATE INDEX idx_queue_sender ON queue(sender_email)",
+        "CREATE INDEX idx_queue_recipient ON queue(recipient_email)",
+        "CREATE INDEX idx_queue_message_id ON queue(message_id)",
+        "CREATE INDEX idx_queue_postfix_qid ON queue(postfix_queue_id)",
+        """
+        CREATE TABLE attempts (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            queue_id          INTEGER NOT NULL REFERENCES queue(id) ON DELETE CASCADE,
+            started_at        TIMESTAMP NOT NULL,
+            finished_at       TIMESTAMP NOT NULL,
+            status_code       INTEGER,
+            outcome           TEXT NOT NULL
+                                  CHECK(outcome IN ('delivered','retry','dead_letter')),
+            error             TEXT,
+            idempotent_replay INTEGER NOT NULL DEFAULT 0
+        )
+        """,
+        "CREATE INDEX idx_attempts_queue ON attempts(queue_id)",
+        "CREATE INDEX idx_attempts_finished ON attempts(finished_at)",
+    ),
+]
 
-CREATE INDEX IF NOT EXISTS idx_state_next_attempt ON queue(state, next_attempt_at);
-CREATE UNIQUE INDEX IF NOT EXISTS unq_idempotency ON queue(idempotency_key);
-CREATE INDEX IF NOT EXISTS idx_ds_id ON queue(ds_id);
-"""
+SCHEMA_VERSION = len(MIGRATIONS)
 
 
 def _utcnow() -> datetime:
@@ -71,6 +107,11 @@ def _row_to_item(row: sqlite3.Row) -> QueueItem:
         delivered_at=_parse_ts(row["delivered_at"]),
         delivered_message_id=row["delivered_message_id"],
         dead_letter_reason=row["dead_letter_reason"],
+        message_id=row["message_id"],
+        size=row["size"],
+        postfix_queue_id=row["postfix_queue_id"],
+        picked_at=_parse_ts(row["picked_at"]),
+        content_pruned_at=_parse_ts(row["content_pruned_at"]),
     )
 
 
@@ -84,19 +125,13 @@ class Queue:
 
     def __init__(self, path: str | Path) -> None:
         self._path = Path(path)
-        self._path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(
-            self._path,
-            isolation_level=None,
-            check_same_thread=False,
-            timeout=30.0,
-        )
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
-        self._conn.execute("PRAGMA foreign_keys=ON")
-        self._conn.executescript(SCHEMA)
+        self._conn = connect(self._path)
+        try:
+            self.schema_version = migrate(self._conn, MIGRATIONS, name="queue.db")
+        except BaseException:
+            self._conn.close()
+            raise
 
     def close(self) -> None:
         with self._lock:

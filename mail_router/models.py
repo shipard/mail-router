@@ -35,6 +35,24 @@ class QueueItem:
     delivered_at: datetime | None
     delivered_message_id: str | None
     dead_letter_reason: str | None
+    # Schema version 2 (#208 U11); None on rows written before the upgrade.
+    message_id: str | None = None
+    size: int | None = None
+    postfix_queue_id: str | None = None
+    picked_at: datetime | None = None
+    content_pruned_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class Attempt:
+    """One call of the data source API for a queue item (table ``attempts``)."""
+
+    started_at: datetime
+    finished_at: datetime
+    outcome: str  # delivered | retry | dead_letter
+    status_code: int | None = None
+    error: str | None = None
+    idempotent_replay: bool = False
 
 
 @dataclass
