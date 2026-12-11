@@ -5,12 +5,37 @@ import contextlib
 import logging
 import os
 import stat
+from dataclasses import dataclass
 from pathlib import Path
 
 from .address import parse_recipient
+from .journal import JournalBuffer, VerdictRecord, utc_ts
 from .lookup import LookupTable
 
 log = logging.getLogger(__name__)
+
+REJECT_UNKNOWN = "REJECT 550 5.1.1 Unknown recipient"
+DEFER_ERROR = "DEFER_IF_PERMIT Mail router policy error"
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """Policy decision for one RCPT TO.
+
+    ``action`` goes to Postfix; ``verdict`` / ``reason`` go to the journal
+    (#208 U10). ``ds_id`` / ``mailbox`` are filled whenever the address is
+    recognisable, rejections included.
+    """
+
+    action: str
+    verdict: str  # ok | reject | defer
+    reason: str | None = None  # unknown_domain | malformed | unknown_data_source
+    #                            | empty_recipient | error
+    ds_id: str | None = None
+    mailbox: str | None = None
+
+
+ERROR_VERDICT = Verdict(DEFER_ERROR, "defer", "error")
 
 
 class PolicyServer:
@@ -26,10 +51,12 @@ class PolicyServer:
         *,
         socket_path: str | Path,
         lookup: LookupTable,
+        journal: JournalBuffer | None = None,
         socket_mode: int = 0o660,
     ) -> None:
         self._socket_path = Path(socket_path)
         self._lookup = lookup
+        self._journal = journal
         self._socket_mode = socket_mode
         self._server: asyncio.AbstractServer | None = None
 
@@ -64,21 +91,19 @@ class PolicyServer:
                 attrs = await _read_request(reader)
                 if attrs is None:
                     break
-                verdict = self._evaluate(attrs)
-                writer.write(f"action={verdict}\n\n".encode())
+                try:
+                    verdict = self._evaluate(attrs)
+                except Exception:  # noqa: BLE001
+                    log.exception("policy_handler_error", extra={"peer": str(peer)})
+                    verdict = ERROR_VERDICT
+                writer.write(f"action={verdict.action}\n\n".encode())
                 await writer.drain()
-                log.debug(
-                    "policy_verdict",
-                    extra={
-                        "recipient": attrs.get("recipient"),
-                        "verdict": verdict,
-                    },
-                )
+                self._after_verdict(attrs, verdict)
         except (ConnectionResetError, BrokenPipeError):
             pass
         except Exception:  # noqa: BLE001
             log.exception("policy_handler_error", extra={"peer": str(peer)})
-            writer.write(b"action=DEFER_IF_PERMIT Mail router policy error\n\n")
+            writer.write(f"action={DEFER_ERROR}\n\n".encode())
             with contextlib.suppress(Exception):
                 await writer.drain()
         finally:
@@ -86,23 +111,77 @@ class PolicyServer:
                 writer.close()
                 await writer.wait_closed()
 
-    def _evaluate(self, attrs: dict[str, str]) -> str:
-        return evaluate_recipient(attrs.get("recipient", ""), self._lookup)
+    def _evaluate(self, attrs: dict[str, str]) -> Verdict:
+        return evaluate(attrs.get("recipient", ""), self._lookup)
+
+    def _after_verdict(self, attrs: dict[str, str], verdict: Verdict) -> None:
+        """Log and journal a verdict that was already sent. Nothing here may
+        raise into the request loop: the journal never changes a verdict."""
+        try:
+            fields = {
+                "recipient": attrs.get("recipient"),
+                "sender": attrs.get("sender"),
+                "client_address": attrs.get("client_address"),
+                "queue_id": attrs.get("queue_id") or None,
+                "verdict": verdict.verdict,
+                "reason": verdict.reason,
+                "ds_id": verdict.ds_id,
+            }
+            # OK is the normal case and stays at DEBUG; rejections are what
+            # the administrator greps for (docs/operations.md → Logy).
+            level = logging.DEBUG if verdict.verdict == "ok" else logging.INFO
+            log.log(level, "policy_verdict", extra=fields)
+            if self._journal is not None:
+                self._journal.record(_record(attrs, verdict))
+        except Exception as exc:  # noqa: BLE001
+            log.error("journal_write_failed",
+                      extra={"dropped": 1, "err": f"{type(exc).__name__}: {exc}"})
 
 
-def evaluate_recipient(recipient: str, lookup: LookupTable) -> str:
+def _record(attrs: dict[str, str], verdict: Verdict) -> VerdictRecord:
+    def attr(name: str) -> str | None:
+        return attrs.get(name) or None
+
+    return VerdictRecord(
+        ts=utc_ts(),
+        instance=attr("instance"),
+        queue_id=attr("queue_id"),
+        client_address=attr("client_address"),
+        client_name=attr("client_name"),
+        helo_name=attr("helo_name"),
+        sender=attr("sender"),
+        recipient=(attrs.get("recipient") or "").strip() or None,
+        ds_id=verdict.ds_id,
+        mailbox=verdict.mailbox,
+        verdict=verdict.verdict,
+        reason=verdict.reason,
+    )
+
+
+def evaluate(recipient: str, lookup: LookupTable) -> Verdict:
     """The policy verdict for one RCPT TO — shared by the server and
     ``shipard-mail-router-admin lookup show`` so both always agree."""
     recipient = recipient.strip()
     if not recipient:
-        return "REJECT 550 5.1.1 Empty recipient"
+        return Verdict("REJECT 550 5.1.1 Empty recipient", "reject", "empty_recipient")
+    local, at, domain = recipient.rpartition("@")
+    if not at or not local or not domain:
+        return Verdict(REJECT_UNKNOWN, "reject", "malformed")
+    domain = domain.lower()
+    if domain not in lookup.allowed_domains:
+        return Verdict(REJECT_UNKNOWN, "reject", "unknown_domain")
     parsed = parse_recipient(recipient, lookup.allowed_domains)
     if parsed is None:
-        return "REJECT 550 5.1.1 Unknown recipient"
-    ds = lookup.resolve(parsed.ds_id)
-    if ds is None:
-        return "REJECT 550 5.1.1 Unknown recipient"
-    return "OK"
+        return Verdict(REJECT_UNKNOWN, "reject", "malformed")
+    if lookup.resolve(parsed.ds_id) is None:
+        return Verdict(REJECT_UNKNOWN, "reject", "unknown_data_source",
+                       parsed.ds_id, parsed.mailbox)
+    return Verdict("OK", "ok", None, parsed.ds_id, parsed.mailbox)
+
+
+def evaluate_recipient(recipient: str, lookup: LookupTable) -> str:
+    """Only the Postfix action of :func:`evaluate`."""
+    return evaluate(recipient, lookup).action
 
 
 async def _read_request(reader: asyncio.StreamReader) -> dict[str, str] | None:

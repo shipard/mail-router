@@ -126,3 +126,29 @@ def test_daemon_start_refuses_invalid_config(tmp_path: Path, capsys) -> None:
         run_policy(["--config", str(_write(tmp_path, data))])
     assert exc.value.code == 1
     assert "lmtp_socket: required key is missing" in capsys.readouterr().err
+
+
+def test_journal_defaults_and_overrides(tmp_path: Path) -> None:
+    config = Config.load(_write(tmp_path, MINIMAL))
+    assert config.journal.db == Path("/var/lib/shipard-mail-router/journal.db")
+    assert config.journal.retention_days == 30
+    config = Config.load(_write(tmp_path, {
+        **MINIMAL, "journal": {"db": "/tmp/j.db", "retention_days": 7},
+    }))
+    assert (config.journal.db, config.journal.retention_days) == (Path("/tmp/j.db"), 7)
+
+
+def test_retention_shorter_than_content_is_an_error(tmp_path: Path) -> None:
+    report = check(_write(tmp_path, {
+        **MINIMAL,
+        "queue": {"prune_delivered_days": 14},
+        "journal": {"retention_days": 10},
+    }))
+    assert report.config is None
+    assert report.errors == [
+        "journal.retention_days: 10 is shorter than queue.prune_delivered_days (14); "
+        "metadata must outlive content",
+    ]
+    # Default retention (30) vs. a longer content period counts too.
+    report = check(_write(tmp_path, {**MINIMAL, "queue": {"prune_delivered_days": 60}}))
+    assert any(e.startswith("journal.retention_days") for e in report.errors)

@@ -18,10 +18,21 @@ worker:
   # Total attempts = max_attempts; after that the item moves to dead_letter.
   backoff: [0, 60, 300, 1800]
 
+# What is kept, and for how long (shipard-mail-router-prune.timer, daily):
+#   message content (.eml)   until delivered + queue.prune_delivered_days;
+#                            dead letters keep it until resolved
+#                            (shpd-mail queue retry / drop)
+#   metadata                 journal.retention_days: policy verdicts,
+#                            queue rows (sender, recipient, data source,
+#                            Message-ID, size) and delivery attempts
+# Nothing leaves this machine (#208 D3). retention_days must be
+# >= prune_delivered_days.
 queue:
-  # Delivered items older than this are deleted daily
-  # (shipard-mail-router-prune.timer).
   prune_delivered_days: 7
+
+journal:
+  db:             /var/lib/shipard-mail-router/journal.db
+  retention_days: 30
 
 lookup_file:   /etc/shipard-mail-router/lookup.json
 lookup_reload: true

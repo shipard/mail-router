@@ -55,8 +55,21 @@ class LookupSyncConfig:
 
 @dataclass
 class QueueConfig:
-    #: Delivered items older than this are deleted by the daily prune timer.
+    #: Content (raw .eml) of delivered items older than this is erased by the
+    #: daily prune timer; the row (metadata) stays for journal.retention_days.
     prune_delivered_days: int = 7
+
+
+DEFAULT_JOURNAL_DB = Path("/var/lib/shipard-mail-router/journal.db")
+
+
+@dataclass
+class JournalConfig:
+    """Receipt journal (#208 D3): policy verdicts and message metadata."""
+
+    db: Path = DEFAULT_JOURNAL_DB
+    #: Verdicts, finished queue rows and attempts older than this are deleted.
+    retention_days: int = 30
 
 
 @dataclass
@@ -69,6 +82,7 @@ class Config:
     worker: WorkerConfig = field(default_factory=WorkerConfig)
     alerts: AlertsConfig = field(default_factory=AlertsConfig)
     queue: QueueConfig = field(default_factory=QueueConfig)
+    journal: JournalConfig = field(default_factory=JournalConfig)
     lookup_sync: LookupSyncConfig | None = None
     log_level: str = "INFO"
 
@@ -180,6 +194,10 @@ SECTIONS: dict[str, dict[str, _Key]] = {
     "queue": {
         "prune_delivered_days": _int(1),
     },
+    "journal": {
+        "db": _str(),
+        "retention_days": _int(1),
+    },
     "lookup_sync": {
         "url": _Key(
             lambda v: isinstance(v, str) and v.startswith(("https://", "http://")),
@@ -235,9 +253,24 @@ def validate(raw: Any, report: ConfigReport) -> None:
         for addr in alerts["to_addresses"]:
             if isinstance(addr, str) and addr.lower().endswith("@example.com"):
                 report.warnings.append(f"alerts.to_addresses: {addr} is a template placeholder")
+    _check_retention(raw, report)
     sync = raw.get("lookup_sync")
     if isinstance(sync, dict) and "XXXX" in str(sync.get("api_key", "")):
         report.warnings.append("lookup_sync.api_key: template placeholder, fill in")
+
+
+def _check_retention(raw: dict[str, Any], report: ConfigReport) -> None:
+    """Metadata must outlive content: a row without metadata but with the
+    .eml would be unreachable by ``trace`` (#208 U8)."""
+    queue = raw.get("queue") if isinstance(raw.get("queue"), dict) else {}
+    journal = raw.get("journal") if isinstance(raw.get("journal"), dict) else {}
+    content = queue.get("prune_delivered_days", QueueConfig.prune_delivered_days)
+    retention = journal.get("retention_days", JournalConfig.retention_days)
+    if _is_int(content) and _is_int(retention) and retention < content:
+        report.errors.append(
+            f"journal.retention_days: {retention} is shorter than "
+            f"queue.prune_delivered_days ({content}); metadata must outlive content"
+        )
 
 
 def _build(raw: dict[str, Any]) -> Config:
@@ -245,6 +278,7 @@ def _build(raw: dict[str, Any]) -> Config:
     worker_raw = raw.get("worker") or {}
     alerts_raw = raw.get("alerts") or {}
     queue_raw = raw.get("queue") or {}
+    journal_raw = raw.get("journal") or {}
     # Optional section: absent -> None, lookup-sync refuses to run.
     # Other processes ignore it entirely.
     sync_raw = raw.get("lookup_sync") or None
@@ -275,6 +309,10 @@ def _build(raw: dict[str, Any]) -> Config:
             prune_delivered_days=queue_raw.get(
                 "prune_delivered_days", QueueConfig.prune_delivered_days
             ),
+        ),
+        journal=JournalConfig(
+            db=Path(journal_raw.get("db", DEFAULT_JOURNAL_DB)),
+            retention_days=journal_raw.get("retention_days", JournalConfig.retention_days),
         ),
         lookup_sync=LookupSyncConfig(
             url=sync_raw["url"],

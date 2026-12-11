@@ -25,7 +25,7 @@ from .address import parse_recipient
 from .config import DEFAULT_CONFIG_PATH, Config, ConfigError, check
 from .logging_setup import configure as configure_logging
 from .lookup import LookupTable, lookup_problems
-from .policy import evaluate_recipient
+from .policy import evaluate
 from .queue import Queue
 
 log = logging.getLogger("mail_router.admin")
@@ -190,6 +190,7 @@ def explain_address(address: str, lookup: LookupTable) -> dict[str, Any]:
     # Parse as if the domain were allowed, to explain the local part too.
     parsed = parse_recipient(address, {domain}) if domain else None
     ds = lookup.resolve(parsed.ds_id) if parsed else None
+    verdict = evaluate(address, lookup)
     return {
         "address": address,
         "domain": domain,
@@ -200,7 +201,8 @@ def explain_address(address: str, lookup: LookupTable) -> dict[str, Any]:
         "ds_found": ds is not None,
         "api_url": ds.api_url if ds else None,
         "api_token": mask_token(ds.api_token) if ds else None,
-        "verdict": evaluate_recipient(address, lookup),
+        "verdict": verdict.action,
+        "reason": verdict.reason,
     }
 
 
@@ -228,7 +230,8 @@ def cmd_lookup_show(args: argparse.Namespace) -> int:
     if info["ds_found"]:
         print(f"api_url         {info['api_url']}")
         print(f"api_token       {info['api_token']}")
-    print(f"policy verdict  {info['verdict']}")
+    reason = f" ({info['reason']})" if info["reason"] else ""
+    print(f"policy verdict  {info['verdict']}{reason}")
     return 0
 
 

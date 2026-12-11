@@ -203,13 +203,18 @@ class JournalBuffer:
                 self._journal = self.open_journal()
             self._journal.write(list(batch))
 
-    def _reset(self) -> None:
-        """Reopen on the next write (the file may have been replaced)."""
-        with self._write_lock:
+    def _reset(self, timeout: float = -1) -> None:
+        """Reopen on the next write (the file may have been replaced).
+        With ``timeout`` it gives up when a write thread still hangs."""
+        if not self._write_lock.acquire(timeout=timeout):
+            return
+        try:
             if self._journal is not None:
                 with contextlib.suppress(Exception):
                     self._journal.close()
                 self._journal = None
+        finally:
+            self._write_lock.release()
 
     def close(self) -> None:
-        self._reset()
+        self._reset(timeout=1.0)

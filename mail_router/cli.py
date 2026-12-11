@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import logging
 import signal
 import sys
@@ -11,6 +12,7 @@ from . import __version__
 from .alerts import Alerter
 from .client import ShpdClient
 from .config import DEFAULT_CONFIG_PATH, Config, ConfigError, check
+from .journal import Journal, JournalBuffer
 from .logging_setup import configure as configure_logging
 from .lookup import LookupTable
 from .lookup_sync import sync_once
@@ -51,14 +53,22 @@ def _install_signal_handlers(loop: asyncio.AbstractEventLoop, stop: asyncio.Even
 
 async def _run_policy(config: Config) -> int:
     lookup = LookupTable(config.lookup_file, auto_reload=config.lookup_reload)
-    server = PolicyServer(socket_path=config.policy_socket, lookup=lookup)
+    # journal.db is opened lazily by the flush thread: a broken journal
+    # must not keep the policy server from answering (#208 U9).
+    journal = JournalBuffer(open_journal=lambda: Journal(config.journal.db))
+    server = PolicyServer(socket_path=config.policy_socket, lookup=lookup, journal=journal)
     stop = asyncio.Event()
     _install_signal_handlers(asyncio.get_running_loop(), stop)
     await server.start()
     serve_task = asyncio.create_task(server.serve_forever())
+    flush_task = asyncio.create_task(journal.run(stop))
     await stop.wait()
     serve_task.cancel()
     await server.stop()
+    # Final flush; a stuck disk must not keep the unit from stopping.
+    with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+        await asyncio.wait_for(flush_task, timeout=5)
+    journal.close()
     return 0
 
 

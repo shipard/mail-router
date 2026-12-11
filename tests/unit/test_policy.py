@@ -1,11 +1,16 @@
 import asyncio
 import json
+import logging
+import sqlite3
+import threading
+import time
 from pathlib import Path
 
 import pytest
 
+from mail_router.journal import Journal, JournalBuffer
 from mail_router.lookup import LookupTable
-from mail_router.policy import PolicyServer
+from mail_router.policy import PolicyServer, evaluate
 
 
 @pytest.fixture
@@ -81,3 +86,155 @@ async def test_policy_persistent_connection(tmp_path: Path, lookup: LookupTable)
         await writer.wait_closed()
     finally:
         await server.stop()
+
+
+# ---------------------------------------------------------------------------
+# Verdict reasons and the receipt journal (#208 U9, U10)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("rcpt, verdict, reason, ds_id, mailbox", [
+    ("firma-xyz+faktury@shipard.email", "ok", None, "firma-xyz", "faktury"),
+    ("", "reject", "empty_recipient", None, None),
+    ("no-at-sign", "reject", "malformed", None, None),
+    ("firma-xyz@example.org", "reject", "unknown_domain", None, None),
+    ("bad_id@shipard.email", "reject", "malformed", None, None),
+    ("neznamy-zdroj+faktury@shipard.email", "reject", "unknown_data_source",
+     "neznamy-zdroj", "faktury"),
+])
+def test_evaluate_reasons(lookup, rcpt, verdict, reason, ds_id, mailbox):
+    v = evaluate(rcpt, lookup)
+    assert (v.verdict, v.reason, v.ds_id, v.mailbox) == (verdict, reason, ds_id, mailbox)
+
+
+REQUEST = (
+    "request=smtpd_access_policy\nprotocol_state=RCPT\ninstance=1a2b.3c4d.1\n"
+    "queue_id={qid}\nclient_address=192.0.2.10\nclient_name=mx.example.org\n"
+    "helo_name=mx.example.org\nsender=alice@example.org\nrecipient={rcpt}\n\n"
+)
+
+
+async def _ask(sock: Path, requests: list[tuple[str, str]]) -> list[bytes]:
+    reader, writer = await asyncio.open_unix_connection(str(sock))
+    answers = []
+    for rcpt, qid in requests:
+        writer.write(REQUEST.format(rcpt=rcpt, qid=qid).encode())
+        await writer.drain()
+        answers.append(await reader.readline())
+        await reader.readline()
+    writer.close()
+    await writer.wait_closed()
+    return answers
+
+
+async def _run_with_journal(tmp_path, lookup, buffer, requests):
+    sock = tmp_path / "policy.sock"
+    server = PolicyServer(socket_path=sock, lookup=lookup, journal=buffer)
+    stop = asyncio.Event()
+    await server.start()
+    flush = asyncio.create_task(buffer.run(stop))
+    try:
+        return await _ask(sock, requests)
+    finally:
+        stop.set()
+        await asyncio.wait_for(flush, timeout=5)
+        await server.stop()
+        buffer.close()
+
+
+@pytest.mark.asyncio
+async def test_verdicts_are_journaled(tmp_path: Path, lookup: LookupTable):
+    db = tmp_path / "journal.db"
+    buffer = JournalBuffer(open_journal=lambda: Journal(db))
+    answers = await _run_with_journal(tmp_path, lookup, buffer, [
+        ("firma-xyz+faktury@shipard.email", ""),
+        ("neznamy-zdroj@shipard.email", "4XyZ1q2w3e"),
+        ("bad_id@shipard.email", "4XyZ1q2w3e"),
+    ])
+    assert answers[0] == b"action=OK\n"
+    assert answers[1].startswith(b"action=REJECT") and answers[2].startswith(b"action=REJECT")
+
+    conn = sqlite3.connect(db)
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute("SELECT * FROM rcpt_verdicts ORDER BY id").fetchall()
+    conn.close()
+    assert [(r["recipient"], r["verdict"], r["reason"], r["ds_id"], r["mailbox"], r["queue_id"])
+            for r in rows] == [
+        ("firma-xyz+faktury@shipard.email", "ok", None, "firma-xyz", "faktury", None),
+        ("neznamy-zdroj@shipard.email", "reject", "unknown_data_source", "neznamy-zdroj",
+         None, "4XyZ1q2w3e"),
+        ("bad_id@shipard.email", "reject", "malformed", None, None, "4XyZ1q2w3e"),
+    ]
+    first = rows[0]
+    assert (first["instance"], first["client_address"], first["client_name"],
+            first["helo_name"], first["sender"]) == (
+        "1a2b.3c4d.1", "192.0.2.10", "mx.example.org", "mx.example.org", "alice@example.org")
+
+
+@pytest.mark.asyncio
+async def test_rejection_logged_at_info_ok_at_debug(tmp_path, lookup, caplog):
+    caplog.set_level(logging.DEBUG, logger="mail_router.policy")
+    buffer = JournalBuffer(open_journal=lambda: Journal(tmp_path / "j.db"))
+    await _run_with_journal(tmp_path, lookup, buffer, [
+        ("firma-xyz@shipard.email", ""), ("neznamy@shipard.email", ""),
+    ])
+    levels = {r.recipient: r.levelno for r in caplog.records if r.msg == "policy_verdict"}
+    assert levels == {"firma-xyz@shipard.email": logging.DEBUG,
+                      "neznamy@shipard.email": logging.INFO}
+
+
+@pytest.mark.asyncio
+async def test_journal_failure_never_changes_verdict(tmp_path, lookup, caplog):
+    def broken() -> Journal:
+        raise sqlite3.OperationalError("unable to open database file")
+
+    buffer = JournalBuffer(open_journal=broken)
+    answers = await _run_with_journal(tmp_path, lookup, buffer, [
+        ("firma-xyz@shipard.email", ""), ("neznamy@shipard.email", ""),
+    ])
+    assert answers[0] == b"action=OK\n"
+    assert answers[1].startswith(b"action=REJECT")
+    failed = [r for r in caplog.records if r.msg == "journal_write_failed"]
+    assert failed and failed[0].dropped == 2
+
+
+class _StuckJournal:
+    """A journal whose disk hangs until released."""
+
+    def __init__(self) -> None:
+        self.release = threading.Event()
+        self.written = 0
+
+    def write(self, records) -> None:
+        self.release.wait(timeout=10)
+        self.written += len(records)
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.mark.asyncio
+async def test_verdict_is_fast_with_stuck_disk(tmp_path: Path, lookup: LookupTable):
+    stuck = _StuckJournal()
+    buffer = JournalBuffer(open_journal=lambda: stuck, interval=0.01, batch_size=10,
+                           max_pending=50)
+    sock = tmp_path / "policy.sock"
+    server = PolicyServer(socket_path=sock, lookup=lookup, journal=buffer)
+    stop = asyncio.Event()
+    await server.start()
+    flush = asyncio.create_task(buffer.run(stop))
+    try:
+        await _ask(sock, [("firma-xyz@shipard.email", "")])
+        await asyncio.sleep(0.05)  # the first flush is now hanging in its thread
+        started = time.monotonic()
+        answers = await _ask(sock, [("firma-xyz@shipard.email", "")] * 200)
+        elapsed = time.monotonic() - started
+        assert all(a == b"action=OK\n" for a in answers)
+        assert elapsed < 1.0, f"200 verdicts took {elapsed:.2f}s with a stuck journal"
+        assert buffer.pending <= 50  # bounded while the disk hangs
+    finally:
+        stuck.release.set()
+        stop.set()
+        await asyncio.wait_for(flush, timeout=5)
+        await server.stop()
+    # 1 written before the hang + the 50 newest kept; the rest dropped, counted.
+    assert stuck.written == 51
