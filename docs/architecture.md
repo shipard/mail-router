@@ -60,6 +60,11 @@ Vše běží jako tři samostatné systemd services (jeden codebase, různé ent
 Monolitní verze byla zvažovaná a zamítnutá: jeden crash (HTTP timeout v 500)
 by zastavil příjem.
 
+Totéž platí pro vazbu unit: `shipard-mail-router.target` služby spouští
+přes `Wants=` (ne `Requires=`) a služby jsou `PartOf=` targetu. Stop
+a restart targetu tak ovládají všechny tři, ale ruční zastavení workeru
+nezastaví target ani příjem (`docs/operations.md` → Zastavení jedné služby).
+
 ## Adresová logika
 
 Formát: `<ds-id>[{+|--}mailbox]@<domain>`

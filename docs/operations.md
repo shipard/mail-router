@@ -67,17 +67,36 @@ systemctl stop     shipard-mail-router.target
 systemctl restart  shipard-mail-router.target
 
 # Jednotlivě (když chceš oprášit jen worker kvůli hotfixu);
-# policy a receiver běží dál, pošta čeká ve frontě jako pending
-systemctl stop     shipard-mail-router-worker
-systemctl start    shipard-mail-router-worker
+# policy a receiver běží dál — viz Zastavení jedné služby níže
 systemctl restart  shipard-mail-router-worker
 
 # Enable at boot
 systemctl enable   shipard-mail-router.target
 
-# Disable (pauza router, Postfix bude kupit mail v queue)
+# Disable — jen vypne start po bootu, běžící router nezastaví
 systemctl disable  shipard-mail-router.target
 ```
+
+### Zastavení jedné služby
+
+Typicky worker — při ladění doručení, výpadku shpd nebo zásahu do fronty.
+Příjem běží dál: policy odpovídá a receiver zapisuje poštu do fronty jako
+`pending`. Po spuštění ji worker doručí.
+
+```bash
+sudo systemctl stop shipard-mail-router-worker
+sudo shpd-mail status        # worker inactive, "! stopped while … is active"
+sudo shpd-mail queue list --state pending
+sudo systemctl start shipard-mail-router-worker
+```
+
+Zastavenou službu vrátí i `systemctl start shipard-mail-router.target`
+nebo `restart` targetu. Dokud stojí, `doctor` hlásí FAIL — stejně jako
+službu, která se při startu targetu nespustila (target je i tak aktivní).
+
+Zastavení policy nebo receiveru příjem zastaví: bez policy dostávají
+odesílatelé dočasnou chybu (4xx), bez receiveru Postfix drží poštu ve své
+frontě a zkouší ji znovu.
 
 **Pořadí při potížích:** nikdy nerestartuj **receiver bez pozornosti k running LMTP**
 — Postfix čeká na 250 OK. Pokud receiver zabiješ v půlce přenosu, Postfix retryuje

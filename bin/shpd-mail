@@ -434,6 +434,15 @@ unit_state() {
     printf '  %-46s %-10s %s\n' "$1" "${active:-unknown}" "$enabled"
 }
 
+# What a stopped service means for mail flow (status, doctor).
+service_down_effect() {
+    case "$1" in
+        policy) echo "Postfix cannot get a verdict, senders get a temporary error (4xx)" ;;
+        receiver) echo "Postfix keeps mail in its own queue and retries" ;;
+        worker) echo "mail is accepted and queued (pending), not delivered" ;;
+    esac
+}
+
 cmd_status() {
     local version hash
     version="$(installed_version || echo "not installed")"
@@ -442,9 +451,14 @@ cmd_status() {
     echo
     echo "Units:"
     unit_state "$TARGET" enabled
-    local s
+    local s target_active=0
+    systemctl is-active --quiet "$TARGET" 2>/dev/null && target_active=1
     for s in "${SERVICES[@]}"; do
         unit_state "shipard-mail-router-$s.service"
+        if [[ $target_active -eq 1 ]] && ! systemctl is-active --quiet "shipard-mail-router-$s.service"; then
+            echo "    ! stopped while $TARGET is active — $(service_down_effect "$s")"
+            echo "      sudo systemctl start shipard-mail-router-$s"
+        fi
     done
     unit_state shipard-mail-router-lookup-sync.timer enabled
     unit_state shipard-mail-router-prune.timer enabled
@@ -597,14 +611,10 @@ cmd_doctor() {
     fi
     # The target only Wants= the services: one of them can be stopped or
     # crashed while the target (and the other two) stay active.
-    local s impact
+    local s
     for s in "${SERVICES[@]}"; do
         if [[ $ROUTER_ACTIVE -eq 1 ]] && ! systemctl is-active --quiet "shipard-mail-router-$s.service"; then
-            case $s in
-                worker) impact="mail is queued, not delivered" ;;
-                *) impact="Postfix defers incoming mail" ;;
-            esac
-            fail "shipard-mail-router-$s.service is not running ($impact) — shpd-mail logs; sudo systemctl start shipard-mail-router-$s"
+            fail "shipard-mail-router-$s.service is not running ($(service_down_effect "$s")) — shpd-mail logs; sudo systemctl start shipard-mail-router-$s"
         fi
     done
     if systemctl is-enabled --quiet shipard-mail-router-prune.timer 2>/dev/null; then
