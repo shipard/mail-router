@@ -21,7 +21,8 @@ smtpd_recipient_restrictions =
     check_policy_service unix:/var/run/shipard-mail-router/policy.sock
 
 # ---- Size limits ----
-message_size_limit = 26214400    # 25 MB
+# 25 MB (Postfix does not allow a comment after a value)
+message_size_limit = 26214400
 
 # ---- TLS (Let's Encrypt) ----
 smtpd_tls_security_level = may

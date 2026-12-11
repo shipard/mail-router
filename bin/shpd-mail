@@ -412,11 +412,16 @@ cmd_upgrade() {
     cmd_status || true
 }
 
+# unit_state <unit> [enabled] — services are started by the target
+# (Requires=), so only the target and timers show their enablement.
 unit_state() {
-    local active enabled
+    local active enabled=""
     active="$(systemctl is-active "$1" 2>/dev/null || true)"
-    enabled="$(systemctl is-enabled "$1" 2>/dev/null || true)"
-    printf '  %-46s %-10s %s\n' "$1" "${active:-unknown}" "${enabled:-not-installed}"
+    if [[ "${2:-}" == "enabled" ]]; then
+        enabled="$(systemctl is-enabled "$1" 2>/dev/null || true)"
+        enabled="${enabled:-not-installed}"
+    fi
+    printf '  %-46s %-10s %s\n' "$1" "${active:-unknown}" "$enabled"
 }
 
 cmd_status() {
@@ -426,13 +431,13 @@ cmd_status() {
     echo "shipard-mail-router $version ($hash)"
     echo
     echo "Units:"
-    unit_state "$TARGET"
+    unit_state "$TARGET" enabled
     local s
     for s in "${SERVICES[@]}"; do
         unit_state "shipard-mail-router-$s.service"
     done
-    unit_state shipard-mail-router-lookup-sync.timer
-    unit_state shipard-mail-router-prune.timer
+    unit_state shipard-mail-router-lookup-sync.timer enabled
+    unit_state shipard-mail-router-prune.timer enabled
 
     local last result
     last="$(systemctl show -p ExecMainExitTimestamp --value shipard-mail-router-lookup-sync.service 2>/dev/null || true)"
@@ -739,7 +744,7 @@ main() {
         stats) admin stats "$@" ;;
         lookup)
             [[ "${1:-}" == "show" && $# -ge 2 ]] || die "usage: shpd-mail lookup show <address> [--json]"
-            admin "$@"
+            admin lookup "$@"
             ;;
         lookup-sync) cmd_lookup_sync "$@" ;;
         dlq) admin list-dlq "$@" ;;
