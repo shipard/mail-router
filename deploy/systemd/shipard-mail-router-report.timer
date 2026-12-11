@@ -1,0 +1,11 @@
+[Unit]
+Description=Shipard mail-router — periodic report to hosting
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+RandomizedDelaySec=30s
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

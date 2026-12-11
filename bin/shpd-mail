@@ -30,6 +30,9 @@ readonly SYSTEMD_DIR="/etc/systemd/system"
 readonly TARGET="shipard-mail-router.target"
 readonly SERVICES=(policy receiver worker)
 readonly ADMIN="$VENV_DIR/bin/shipard-mail-router-admin"
+# Commit of the installation (#208 U26): the service user cannot run git
+# over the checkout in every setup, the report and status read this file.
+readonly REVISION_FILE="$OPT_DIR/revision"
 # Ubuntu 26.04 runs postfix.service; older Debian/Ubuntu postfix@-.service.
 readonly POSTFIX_UNITS="postfix*"
 
@@ -119,6 +122,14 @@ installed_version() {
     "$VENV_DIR/bin/python" -c 'import mail_router; print(mail_router.__version__)' 2>/dev/null
 }
 
+# Commit for status: the file install/upgrade writes, git only as fallback.
+installed_revision() {
+    local rev=""
+    [[ -r "$REVISION_FILE" ]] && rev="$(head -n1 "$REVISION_FILE")"
+    [[ -n "$rev" ]] || rev="$(git_src rev-parse --short HEAD 2>/dev/null || true)"
+    echo "${rev:-no git}"
+}
+
 # --------------------------------------------------------------------------
 # install / upgrade building blocks
 # --------------------------------------------------------------------------
@@ -185,6 +196,20 @@ ensure_symlink() {
         ln -sfn "$target" /usr/bin/shpd-mail
         info "/usr/bin/shpd-mail -> $target"
     fi
+}
+
+# Every install and upgrade run, even without new commits (#208 U26).
+write_revision() {
+    local rev
+    if ! rev="$(git_src rev-parse --short HEAD 2>/dev/null)" || [[ -z "$rev" ]]; then
+        info "revision unknown (git failed) — $REVISION_FILE not written"
+        return 0
+    fi
+    printf '%s\n' "$rev" >"$REVISION_FILE.tmp"
+    chmod 0644 "$REVISION_FILE.tmp"
+    chown root:root "$REVISION_FILE.tmp"
+    mv -f "$REVISION_FILE.tmp" "$REVISION_FILE"
+    info "$REVISION_FILE: $rev"
 }
 
 ensure_templates() {
@@ -279,6 +304,8 @@ cmd_install() {
     pip_install deps
     step "CLI symlink"
     ensure_symlink
+    step "revision"
+    write_revision
     step "config and lookup templates"
     ensure_templates
     step "systemd units"
@@ -299,6 +326,8 @@ Installed. The service was NOT started. Next:
        sudo systemctl enable --now $TARGET shipard-mail-router-prune.timer
      optional, lookup.json from the hosting:
        sudo systemctl enable --now shipard-mail-router-lookup-sync.timer
+     optional, report to the hosting (report: in config.yaml):
+       sudo systemctl enable --now shipard-mail-router-report.timer
 EOF
     if [[ $BIND_PENDING -eq 1 ]]; then
         cat <<EOF
@@ -346,6 +375,7 @@ cmd_upgrade() {
     ahead="$(git_src rev-list --count '@{upstream}..HEAD')"
     [[ "$ahead" -eq 0 ]] || die "$ahead local commit(s) not in upstream — fast-forward impossible"
     if [[ "$count" -eq 0 && $full -eq 0 ]]; then
+        [[ $dry_run -eq 1 ]] || write_revision
         echo "Already up to date ($old)."
         return 0
     fi
@@ -375,6 +405,7 @@ cmd_upgrade() {
     plan_line "$do_code" "migrate queue.db / journal.db schema (only adds, #208 U12)"
     plan_line "$do_units" "refresh systemd units + daemon-reload (deploy/systemd/)"
     plan_line "$do_restart" "systemctl restart $TARGET (timers: daemon-reload only)"
+    plan_line 1 "write $REVISION_FILE"
     plan_line 1 "status"
     if [[ $dry_run -eq 1 ]]; then
         echo "Dry run — nothing changed."
@@ -384,6 +415,7 @@ cmd_upgrade() {
     step "git pull"
     git_src pull --ff-only --quiet
     new="$(git_src rev-parse --short HEAD)"
+    write_revision
     if [[ $do_pkgs -eq 1 ]]; then
         step "OS packages"
         install_packages
@@ -443,10 +475,22 @@ service_down_effect() {
     esac
 }
 
+# last_run <label> <oneshot service> — when it last finished and how.
+last_run() {
+    local last result
+    last="$(systemctl show -p ExecMainExitTimestamp --value "$2" 2>/dev/null || true)"
+    result="$(systemctl show -p Result --value "$2" 2>/dev/null || true)"
+    if [[ -z "$last" || "$last" == "n/a" ]]; then
+        echo "  $1 last run: never"
+    else
+        echo "  $1 last run: $last (${result:-n/a})"
+    fi
+}
+
 cmd_status() {
     local version hash
     version="$(installed_version || echo "not installed")"
-    hash="$(git_src rev-parse --short HEAD 2>/dev/null || echo "no git")"
+    hash="$(installed_revision)"
     echo "shipard-mail-router $version ($hash)"
     echo
     echo "Units:"
@@ -462,15 +506,10 @@ cmd_status() {
     done
     unit_state shipard-mail-router-lookup-sync.timer enabled
     unit_state shipard-mail-router-prune.timer enabled
+    unit_state shipard-mail-router-report.timer enabled
 
-    local last result
-    last="$(systemctl show -p ExecMainExitTimestamp --value shipard-mail-router-lookup-sync.service 2>/dev/null || true)"
-    result="$(systemctl show -p Result --value shipard-mail-router-lookup-sync.service 2>/dev/null || true)"
-    if [[ -z "$last" || "$last" == "n/a" ]]; then
-        echo "  lookup-sync last run: never"
-    else
-        echo "  lookup-sync last run: $last (${result:-n/a})"
-    fi
+    last_run lookup-sync shipard-mail-router-lookup-sync.service
+    last_run report shipard-mail-router-report.service
 
     echo
     if ! have_venv; then
@@ -490,6 +529,9 @@ cmd_status() {
         "Lookup: %s" % d["lookup"]["path"],
         "  %s, %s DS, hosts: %s" % ("valid" if d["lookup"]["valid"] else "INVALID", d["lookup"]["ds_count"], ", ".join(d["lookup"]["hosts"]) or "-"),
         "  changed: %s, ETag: %s, sync: %s" % (d["lookup"]["mtime"] or "-", d["lookup"]["etag"] or "-", "configured" if d["lookup"]["sync_configured"] else "not configured"),
+        "  last successful sync (200/304): %s" % (d["lookup"]["last_sync_ok_at"] or "never"),
+        "",
+        "Report to hosting: %s" % ("configured" if d["report_configured"] else "off (no report: section)"),
     ])' <<<"$data"
 }
 
@@ -499,6 +541,7 @@ DOCTOR_FAILS=0
 DOCTOR_WARNS=0
 
 ok() { printf 'OK    %s\n' "$*"; }
+note() { printf 'INFO  %s\n' "$*"; }
 warn() { printf 'WARN  %s\n' "$*"; DOCTOR_WARNS=$((DOCTOR_WARNS + 1)); }
 fail() { printf 'FAIL  %s\n' "$*"; DOCTOR_FAILS=$((DOCTOR_FAILS + 1)); }
 
@@ -622,6 +665,7 @@ cmd_doctor() {
     else
         warn "shipard-mail-router-prune.timer not enabled — delivered mail is never pruned"
     fi
+    [[ $config_ok -eq 1 ]] && doctor_report "$check_json"
 
     # Postfix side
     local postfix_ok=1
@@ -679,6 +723,30 @@ cmd_doctor() {
     echo
     echo "doctor: $DOCTOR_FAILS failure(s), $DOCTOR_WARNS warning(s)"
     [[ $DOCTOR_FAILS -eq 0 ]]
+}
+
+# Report to the hosting (#208 U29): with a report: section the timer must
+# run and its last run must have succeeded; without one it is only noted.
+doctor_report() {
+    local configured unit=shipard-mail-router-report.service result last
+    configured="$(json_get 'd.get("report_configured")' <<<"$1" 2>/dev/null || true)"
+    if [[ "$configured" != "True" ]]; then
+        note "report to hosting off (no report: section in config.yaml)"
+        return 0
+    fi
+    if ! systemctl is-enabled --quiet shipard-mail-router-report.timer 2>/dev/null; then
+        fail "report: is configured but shipard-mail-router-report.timer is not enabled — hosting reports router_silent; sudo systemctl enable --now shipard-mail-router-report.timer"
+        return 0
+    fi
+    last="$(systemctl show -p ExecMainExitTimestamp --value "$unit" 2>/dev/null || true)"
+    result="$(systemctl show -p Result --value "$unit" 2>/dev/null || true)"
+    if [[ -z "$last" || "$last" == "n/a" ]]; then
+        warn "report timer enabled, no run yet — sudo shpd-mail report"
+    elif [[ "$result" == "success" ]]; then
+        ok "report to hosting, last run $last"
+    else
+        fail "last report run failed ($result) — sudo shpd-mail report; docs/troubleshooting.md"
+    fi
 }
 
 doctor_schema() {
@@ -750,14 +818,30 @@ cmd_logs() {
     exec journalctl "${args[@]}"
 }
 
-cmd_lookup_sync() {
-    need_root lookup-sync
-    local unit=shipard-mail-router-lookup-sync.service since rc=0
+# run_oneshot <unit> — start it now, show what it logged and its result.
+run_oneshot() {
+    local unit="$1" since rc=0
     since="$(date '+%Y-%m-%d %H:%M:%S')"
     systemctl start "$unit" || rc=$?
     journalctl -u "$unit" --since "$since" --no-pager -o cat
     echo "result: $(systemctl show -p Result --value "$unit")"
     return $rc
+}
+
+cmd_lookup_sync() {
+    need_root lookup-sync
+    run_oneshot shipard-mail-router-lookup-sync.service
+}
+
+cmd_report() {
+    case "${1:-}" in
+        --print) admin report-print ;;
+        "")
+            need_root report
+            run_oneshot shipard-mail-router-report.service
+            ;;
+        *) die "usage: shpd-mail report [--print]" ;;
+    esac
 }
 
 # 30m / 24h / 7d → systemd relative time (-30m); ISO dates pass through.
@@ -847,6 +931,8 @@ Mail-router verbs:
                                  queue counts, today's numbers, daily per data source
   lookup show <address> [--json] how an address is routed (token shown as prefix only)
   lookup-sync                    run lookup-sync now and show its result (root)
+  report [--print]               send the report to the hosting now and show its result
+                                 (root); --print = show the report, send nothing
 
 --since takes 30m, 24h, 7d or an ISO date.
 
@@ -870,6 +956,7 @@ main() {
             admin lookup "$@"
             ;;
         lookup-sync) cmd_lookup_sync "$@" ;;
+        report) cmd_report "$@" ;;
         trace) cmd_trace "$@" ;;
         queue) admin queue "$@" ;;
         dlq) admin queue list --state dead_letter "$@" ;;

@@ -79,6 +79,7 @@ def cmd_config_check(args: argparse.Namespace) -> int:
     }
     if cfg.config is not None:
         result["lookup"] = lookup_file_report(cfg.config.lookup_file)
+        result["report_configured"] = cfg.config.report is not None  # doctor
     ok = not cfg.errors and not result.get("lookup", {}).get("errors")
     result["ok"] = ok
 

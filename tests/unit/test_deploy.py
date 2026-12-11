@@ -43,3 +43,21 @@ def test_service_part_of_target(service):
     # Stop and restart of the target still cover all three services.
     assert unit_values(service, "Unit", "PartOf") == [TARGET]
     assert unit_values(service, "Install", "WantedBy") == [TARGET]
+
+
+ONESHOTS = ["shipard-mail-router-lookup-sync.service", "shipard-mail-router-report.service"]
+
+
+@pytest.mark.parametrize("unit", ONESHOTS)
+def test_oneshots_write_the_state_directory(unit):
+    # lookup-sync.json (U25) and the databases the report opens (U28).
+    assert "/var/lib/shipard-mail-router" in unit_values(unit, "Service", "ReadWritePaths")
+    assert unit_values(unit, "Service", "ProtectSystem") == ["strict"]
+    assert unit_values(unit, "Service", "NoNewPrivileges") == ["yes"]
+
+
+def test_report_timer():
+    name = "shipard-mail-router-report.timer"
+    assert unit_values(name, "Timer", "OnBootSec") == ["1min"]
+    assert unit_values(name, "Timer", "OnUnitActiveSec") == ["5min"]
+    assert unit_values(name, "Timer", "RandomizedDelaySec") == ["30s"]

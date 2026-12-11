@@ -1,0 +1,21 @@
+[Unit]
+Description=Shipard mail-router — report of state and daily counts to hosting (oneshot)
+After=network.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=shipard-mail-router
+Group=shipard-mail-router
+ExecStart=/opt/shipard-mail-router/venv/bin/shipard-mail-router-report
+StandardOutput=journal
+StandardError=journal
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# Reads queue.db, journal.db and lookup-sync.json. SQLite in WAL mode
+# writes the -shm file even to read, and the first process to open an
+# out-of-date database migrates it (#208 U12) — so read-write, as prune.
+ReadWritePaths=/var/lib/shipard-mail-router
