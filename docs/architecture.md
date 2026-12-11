@@ -111,7 +111,8 @@ router zůstává bez obsahové logiky a zprávu dostane až po verdiktu.
 Router se rspamd nemluví při příjmu vůbec; jen `trace` čte historii
 z controlleru `127.0.0.1:11334` (`mail_router/rspamd.py`, U38). rspamd
 3.8 v historii queue ID nemá, `trace` zprávu hledá podle odesílatele,
-příjemců a času.
+příjemců, času a velikosti (`size` z dotazu END-OF-MESSAGE se shoduje
+s velikostí v historii — rozliší i zprávy odeslané v téže sekundě).
 
 ### Report do hostingu (#208 D9–D14)
 

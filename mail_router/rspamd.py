@@ -13,7 +13,7 @@ History (U38):
 The controller listens on ``127.0.0.1:11334``; requests from localhost need
 no password (``secure_ip``). Its history is short (``history_redis``
 ``nrows``, 200 by default) and has no Postfix queue ID (rspamd 3.8), so a
-message is found by envelope sender, recipient and time. A message stopped
+message is found by envelope sender, recipient, time and size. A message stopped
 by the GTUBE test pattern is never written to the history at all.
 
 The controller being down is never an error of the caller: :meth:`History.rows`
@@ -178,10 +178,14 @@ class Scan:
 
 def find(
     rows: list[dict[str, Any]], *, sender: str | None, recipients: set[str], at: datetime,
-    window: timedelta,
+    window: timedelta, size: int | None = None,
 ) -> Scan | None:
     """The history row of a message: same envelope sender, one of its
-    recipients, within ``window`` of ``at``; the closest in time wins."""
+    recipients, within ``window`` of ``at``; the closest in time wins.
+
+    ``size`` (END-OF-MESSAGE of the policy) equals the ``size`` rspamd
+    records — it tells apart messages of one sender sent in the same
+    second, which time alone cannot."""
     sender_l = (sender or "").lower()
     rcpts = {r.lower() for r in recipients if r}
     best: tuple[float, dict[str, Any]] | None = None
@@ -199,6 +203,8 @@ def find(
         if isinstance(row_rcpts, str):
             row_rcpts = [row_rcpts]
         if rcpts and not rcpts & {str(r).lower() for r in row_rcpts}:
+            continue
+        if size is not None and isinstance(row.get("size"), int) and row["size"] != size:
             continue
         if best is None or delta < best[0]:
             best = (delta, row)

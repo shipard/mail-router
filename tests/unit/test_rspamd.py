@@ -28,6 +28,18 @@ def test_find_matches_sender_recipient_and_time():
     assert scan is not None and scan.action == "add header"
 
 
+def test_find_tells_apart_messages_of_one_second_by_size():
+    """GTUBE, EICAR and a clean message from one sender in one second: the
+    size of END-OF-MESSAGE picks the right row; GTUBE is not in history."""
+    rows = [row(0, action="no action", size=388), row(0, action="reject", size=768)]
+    kw = dict(sender="alice@example.org", recipients={"firma-xyz@shipard.email"}, at=T,
+              window=timedelta(minutes=2))
+    assert rspamd.find(rows, size=768, **kw).action == "reject"
+    assert rspamd.find(rows, size=388, **kw).action == "no action"
+    assert rspamd.find(rows, size=317, **kw) is None
+    assert rspamd.find([row(0, action="reject")], size=317, **kw).action == "reject"
+
+
 def test_find_nothing_outside_the_window_or_broken_rows():
     rows = [row(-600), {"unix_time": "x"}, {"sender_smtp": "alice@example.org"}]
     assert rspamd.find(rows, sender="alice@example.org", recipients={"firma-xyz@shipard.email"},

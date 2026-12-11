@@ -549,6 +549,20 @@ def test_trace_antispam_spam_symbols(env, capsys, history):
     assert "MIME_GOOD" not in out
 
 
+def test_trace_antispam_same_second_pairs_by_size(env, capsys, history):
+    t = _refused(env)  # END-OF-MESSAGE size 2048
+    history._rows = [
+        _history_row(t, "no action", {}, size=388),
+        _history_row(t, "reject", {"CLAM_VIRUS": {"score": 0, "options": ["Eicar-Signature"]}},
+                     size=2048),
+    ]
+    [tx] = trace_json(env, capsys, "7C0FFEE01")
+    assert tx["antispam"]["scan"]["action"] == "reject"
+    history._rows = [_history_row(t, "no action", {}, size=388)]
+    [tx] = trace_json(env, capsys, "7C0FFEE01")
+    assert tx["antispam"] == {"found": False, "scan": None, "error": None}
+
+
 def test_trace_antispam_not_in_history(env, capsys, history):
     _refused(env)
     history._rows = []

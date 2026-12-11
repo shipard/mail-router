@@ -20,7 +20,7 @@ estimate.
 A transaction that reached END-OF-MESSAGE but never the queue was refused
 after DATA — by the antispam milter in front of Postfix, as a rule. After
 :data:`ANTISPAM_AFTER` the rspamd history says why, if it still has the
-message (U38).
+message (U38); it is found by sender, recipient, time and size.
 """
 
 from __future__ import annotations
@@ -393,7 +393,7 @@ def _check_antispam(tx: Transaction, source: rspamd.HistorySource, now: datetime
         tx.antispam = {"found": False, "scan": None, "error": source.error or "unavailable"}
         return
     scan = rspamd.find(rows, sender=tx.sender, recipients=accepted, at=at,
-                       window=PAIRING_WINDOW)
+                       window=PAIRING_WINDOW, size=tx.data.get("size"))
     tx.antispam = {"found": scan is not None, "scan": scan.as_dict() if scan else None,
                    "error": None}
 
