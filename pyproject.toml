@@ -30,7 +30,7 @@ dev = [
 shipard-mail-router-policy = "mail_router.cli:run_policy"
 shipard-mail-router-receiver = "mail_router.cli:run_receiver"
 shipard-mail-router-worker = "mail_router.cli:run_worker"
-shipard-mail-router-admin = "mail_router.admin:main"
+shipard-mail-router-admin = "mail_router.admin:cli_main"
 shipard-mail-router-lookup-sync = "mail_router.cli:run_lookup_sync"
 
 [tool.setuptools.packages.find]

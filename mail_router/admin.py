@@ -12,6 +12,8 @@ import argparse
 import contextlib
 import json
 import logging
+import logging.handlers
+import os
 import sys
 import time
 from datetime import UTC, datetime
@@ -21,15 +23,26 @@ from typing import Any
 import httpx
 
 from . import __version__
+from . import journal as journal_schema
+from . import queue as queue_schema
 from .address import parse_recipient
 from .config import DEFAULT_CONFIG_PATH, Config, ConfigError, check
 from .journal import Journal
+from .logging_setup import JsonFormatter
 from .logging_setup import configure as configure_logging
 from .lookup import LookupTable, lookup_problems
+from .models import QueueItem
 from .policy import evaluate
 from .queue import Queue
+from .schema import inspect
+from .stats import COUNTERS, daily_counts, totals
+from .trace import format_text, parse_since, trace
 
 log = logging.getLogger("mail_router.admin")
+#: Administrator actions (queue_retried, queue_dropped). The admin runs from
+#: a terminal, so stderr is not the journal: :func:`cli_main` sends these to
+#: syslog as ``shipard-mail-router-admin`` (docs/operations.md → Logy).
+audit = logging.getLogger("mail_router.admin.audit")
 
 
 def mask_token(token: str) -> str:
@@ -132,11 +145,38 @@ def _age(seconds: int | None) -> str:
     return f"{seconds}s"
 
 
+class _Stores:
+    """Queue and journal for read-mostly admin verbs; migrates like any
+    process that opens them (#208 U12)."""
+
+    def __init__(self, config: Config) -> None:
+        self.queue = Queue(config.queue_db)
+        try:
+            self.journal = Journal(config.journal.db)
+        except BaseException:
+            self.queue.close()
+            raise
+
+    def __enter__(self) -> _Stores:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.journal.close()
+        self.queue.close()
+
+
 def cmd_stats(args: argparse.Namespace) -> int:
     config = _load(args.config)
     summary = _queue_summary(config)
+    with _Stores(config) as st:
+        today = totals(daily_counts(st.queue.conn, st.journal.conn, days=1))
+        by_ds = (daily_counts(st.queue.conn, st.journal.conn, days=args.days)
+                 if args.by_ds else None)
     if args.json:
-        _print_json(summary)
+        data: dict[str, Any] = {**summary, "today": today}
+        if by_ds is not None:
+            data["by_ds"] = by_ds
+        _print_json(data)
         return 0
     print(f"pending      {summary['pending']}")
     print(f"in_flight    {summary['in_flight']}"
@@ -144,6 +184,14 @@ def cmd_stats(args: argparse.Namespace) -> int:
     print(f"delivered    {summary['delivered']}")
     print(f"dead_letter  {summary['dead_letter']}")
     print(f"oldest pending: {_age(summary['oldest_pending_age'])}")
+    print()
+    print("today (UTC): " + ", ".join(f"{c} {today[c]}" for c in COUNTERS))
+    if by_ds is not None:
+        print()
+        print(f"{'DAY':<10}  {'DATA SOURCE':<24}" + "".join(f"{c.upper():>12}" for c in COUNTERS))
+        for row in by_ds:
+            print(f"{row['day']:<10}  {row['ds_id'] or '(unknown)':<24}"
+                  + "".join(f"{row[c]:>12}" for c in COUNTERS))
     return 0
 
 
@@ -265,6 +313,7 @@ def cmd_lookup_sync_probe(args: argparse.Namespace) -> int:
 
 
 def cmd_list_dlq(args: argparse.Namespace) -> int:
+    """JSON lines; kept for scripts. ``shpd-mail dlq`` uses ``queue list``."""
     config = _load(args.config)
     queue = Queue(config.queue_db)
     try:
@@ -279,6 +328,260 @@ def cmd_list_dlq(args: argparse.Namespace) -> int:
             }, ensure_ascii=False))
     finally:
         queue.close()
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# trace, queue list / show / retry / drop (#208 etapa 2)
+# ---------------------------------------------------------------------------
+
+
+def _since(value: str | None) -> datetime | None:
+    if value is None:
+        return None
+    try:
+        return parse_since(value)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(2) from None
+
+
+def cmd_trace(args: argparse.Namespace) -> int:
+    """Exit 0 also when nothing matches (the answer is "no")."""
+    config = _load(args.config)
+    since = _since(args.since)
+    assert since is not None
+    with _Stores(config) as st:
+        result = trace(st.queue.conn, st.journal.conn, args.query, since=since,
+                       limit=args.limit)
+    if args.json:
+        _print_json([t.as_dict() for t in result])
+        return 0
+    if not result:
+        print(f"nothing for {args.query!r} since {since:%Y-%m-%d %H:%M} UTC "
+              "(router journal; Postfix itself: --postfix)")
+        return 0
+    print("\n".join(format_text(result)).rstrip())
+    return 0
+
+
+def _item_dict(item: QueueItem) -> dict[str, Any]:
+    return {
+        "id": item.id,
+        "state": item.state,
+        "received_at": item.received_at.isoformat(),
+        "sender": item.sender_email,
+        "recipient": item.recipient_email,
+        "ds_id": item.ds_id,
+        "mailbox": item.mailbox,
+        "message_id": item.message_id,
+        "size": item.size,
+        "postfix_queue_id": item.postfix_queue_id,
+        "attempt_count": item.attempt_count,
+        "next_attempt_at": item.next_attempt_at.isoformat() if item.next_attempt_at else None,
+        "last_error": item.last_error,
+        "delivered_at": item.delivered_at.isoformat() if item.delivered_at else None,
+        "delivered_message_id": item.delivered_message_id,
+        "dead_letter_reason": item.dead_letter_reason,
+        "picked_at": item.picked_at.isoformat() if item.picked_at else None,
+        "content_pruned_at": (item.content_pruned_at.isoformat()
+                              if item.content_pruned_at else None),
+    }
+
+
+def _fmt_ts(dt: datetime | None) -> str:
+    return dt.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S") if dt else "-"
+
+
+def _ds(item: QueueItem) -> str:
+    return item.ds_id + (f"/{item.mailbox}" if item.mailbox else "")
+
+
+def cmd_queue_list(args: argparse.Namespace) -> int:
+    config = _load(args.config)
+    queue = Queue(config.queue_db)
+    try:
+        items = queue.list_items(state=args.state, ds_id=args.ds, since=_since(args.since),
+                                 limit=args.limit)
+    finally:
+        queue.close()
+    if args.json:
+        _print_json([_item_dict(i) for i in items])
+        return 0
+    if not items:
+        print("no queue items match")
+        return 0
+    print(f"{'ID':>6}  {'RECEIVED (UTC)':<19}  {'STATE':<11}  {'DATA SOURCE':<24}  "
+          f"{'TRIES':>5}  SENDER → RECIPIENT")
+    for i in items:
+        note = i.dead_letter_reason if i.state == "dead_letter" else i.last_error
+        line = (f"{i.id:>6}  {_fmt_ts(i.received_at)}  {i.state:<11}  {_ds(i):<24}  "
+                f"{i.attempt_count:>5}  {i.sender_email or '<>'} → {i.recipient_email}")
+        print(line + (f"  [{note}]" if note else ""))
+    return 0
+
+
+def cmd_queue_show(args: argparse.Namespace) -> int:
+    config = _load(args.config)
+    queue = Queue(config.queue_db)
+    try:
+        item = queue.get(args.id)
+        attempts = queue.attempts(args.id) if item else []
+    finally:
+        queue.close()
+    if item is None:
+        print(f"queue item #{args.id} does not exist", file=sys.stderr)
+        return 1
+    if args.eml:
+        # The only place that ever prints message content (#208 U15).
+        if item.content_pruned_at is not None or not item.raw_eml:
+            print(f"content of #{item.id} was erased {_fmt_ts(item.content_pruned_at)} "
+                  "(queue.prune_delivered_days)", file=sys.stderr)
+            return 1
+        sys.stdout.buffer.write(item.raw_eml)
+        sys.stdout.buffer.flush()
+        return 0
+    data = _item_dict(item)
+    data["attempts"] = [
+        {"started_at": a.started_at.isoformat(), "finished_at": a.finished_at.isoformat(),
+         "status_code": a.status_code, "outcome": a.outcome, "error": a.error,
+         "idempotent_replay": a.idempotent_replay}
+        for a in attempts
+    ]
+    if args.json:
+        _print_json(data)
+        return 0
+    for key, value in data.items():
+        if key == "attempts":
+            continue
+        print(f"{key:<21} {value if value is not None else '-'}")
+    print(f"{'content':<21} "
+          + ("erased" if item.content_pruned_at else f"{item.size or len(item.raw_eml)} B"
+             " (shpd-mail queue show --eml)"))
+    print()
+    if not attempts:
+        print("no delivery attempts")
+    for a in attempts:
+        status = f"HTTP {a.status_code}" if a.status_code else "no response"
+        took = (a.finished_at - a.started_at).total_seconds()
+        replay = "  (idempotent replay)" if a.idempotent_replay else ""
+        print(f"attempt {_fmt_ts(a.started_at)}  {took:>5.1f} s  {status:<11}  {a.outcome}"
+              + (f"  {a.error}" if a.error else "") + replay)
+    return 0
+
+
+def _confirm(question: str, yes: bool) -> bool:
+    if yes:
+        return True
+    if not sys.stdin.isatty():
+        print("not a terminal: add --yes to confirm", file=sys.stderr)
+        return False
+    return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+
+
+def _targets(queue: Queue, args: argparse.Namespace, verb: str) -> list[int] | None:
+    """Ids to act on, or None when nothing should change (exit code set by
+    the caller). Single id: must be a dead letter. ``--ds``: count first,
+    change only with --yes (#208 U14)."""
+    if (args.id is None) == (args.ds is None):
+        print(f"queue {verb}: give either <id> or --ds ID", file=sys.stderr)
+        raise SystemExit(2)
+    if args.ds is not None:
+        ids = queue.dead_letter_ids(args.ds)
+        print(f"{len(ids)} dead letter(s) for data source {args.ds}")
+        if ids and not args.yes:
+            print(f"nothing changed; to {verb} them: shpd-mail queue {verb} --ds {args.ds} --yes")
+            return None
+        return ids
+    item = queue.get(args.id)
+    if item is None:
+        print(f"queue item #{args.id} does not exist", file=sys.stderr)
+        raise SystemExit(1)
+    if item.state != "dead_letter":
+        print(f"queue item #{item.id} is {item.state}, not dead_letter — "
+              f"only dead letters can be {verb}ed", file=sys.stderr)
+        raise SystemExit(1)
+    return [item.id]
+
+
+def cmd_queue_retry(args: argparse.Namespace) -> int:
+    config = _load(args.config)
+    queue = Queue(config.queue_db)
+    try:
+        ids = _targets(queue, args, "retry")
+        if not ids:
+            return 0
+        items = {i: queue.get(i) for i in ids}
+        done = queue.retry_dead_letters(ids)
+    finally:
+        queue.close()
+    for item_id in done:
+        item = items[item_id]
+        audit.info("queue_retried", extra={
+            "id": item_id, "ds_id": item.ds_id if item else None,
+            "reason": item.dead_letter_reason if item else None,
+        })
+    print(f"{len(done)} item(s) back in pending; the worker delivers them within "
+          "worker.poll_interval")
+    return 0
+
+
+def cmd_queue_drop(args: argparse.Namespace) -> int:
+    config = _load(args.config)
+    queue = Queue(config.queue_db)
+    try:
+        ids = _targets(queue, args, "drop")
+        if not ids:
+            return 0
+        if args.id is not None:
+            item = queue.get(args.id)
+            assert item is not None
+            if not _confirm(f"Delete dead letter #{item.id} for {_ds(item)} "
+                            f"({item.dead_letter_reason}) for good?", args.yes):
+                print("nothing changed")
+                return 1
+        dropped = queue.drop_dead_letters(ids)
+    finally:
+        queue.close()
+    for item in dropped:
+        audit.info("queue_dropped", extra={
+            "id": item.id, "ds_id": item.ds_id, "reason": item.dead_letter_reason,
+        })
+    print(f"{len(dropped)} dead letter(s) deleted")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# schema-info, schema-migrate
+# ---------------------------------------------------------------------------
+
+
+def _schema_report(config: Config) -> dict[str, Any]:
+    return {
+        "queue": inspect(config.queue_db, known=queue_schema.SCHEMA_VERSION),
+        "journal": inspect(config.journal.db, known=journal_schema.SCHEMA_VERSION),
+    }
+
+
+def cmd_schema_info(args: argparse.Namespace) -> int:
+    """Read-only (doctor): never creates or migrates a database."""
+    config = _load(args.config)
+    report = _schema_report(config)
+    if args.json:
+        _print_json(report)
+    else:
+        for name, info in report.items():
+            print(f"{name:<8} {info['path']}  version {info['version']} "
+                  f"(code knows {info['known']}): {info['state']}")
+    return 1 if any(i["state"] in ("too_new", "error") for i in report.values()) else 0
+
+
+def cmd_schema_migrate(args: argparse.Namespace) -> int:
+    """Migrate both databases now (upgrade runs it before the restart)."""
+    config = _load(args.config)
+    with _Stores(config) as st:
+        print(f"queue.db   schema version {st.queue.schema_version}")
+        print(f"journal.db schema version {st.journal.schema_version}")
     return 0
 
 
@@ -330,8 +633,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_config_check)
 
-    p = sub.add_parser("stats", help="queue counts and age of the oldest pending item")
+    p = sub.add_parser("stats", help="queue counts, today's numbers, per data source")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--by-ds", action="store_true", help="daily counts per data source")
+    p.add_argument("--days", type=int, default=7, help="with --by-ds (default 7)")
     p.set_defaults(func=cmd_stats)
 
     p = sub.add_parser("status-data", help="machine-readable data for shpd-mail status")
@@ -348,7 +653,44 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("lookup-sync-probe", help="GET the lookup URL once, write nothing")
     p.set_defaults(func=cmd_lookup_sync_probe)
 
-    p = sub.add_parser("list-dlq", help="list recent dead-letter items")
+    p = sub.add_parser("trace", help="what happened to a message (journal + queue)")
+    p.add_argument("query", help="address, <message-id>, data source id, client IP, "
+                                 "Postfix queue ID")
+    p.add_argument("--since", default="24h", help="30m, 24h, 7d or an ISO date (default 24h)")
+    p.add_argument("--limit", type=int, default=20, help="transactions (default 20)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_trace)
+
+    p = sub.add_parser("queue", help="queue items: list, show, retry, drop")
+    qsub = p.add_subparsers(dest="queue_cmd", required=True)
+    ps = qsub.add_parser("list", help="queue rows with metadata, no content")
+    ps.add_argument("--state", choices=("pending", "in_flight", "delivered", "dead_letter"))
+    ps.add_argument("--ds", help="data source id")
+    ps.add_argument("--since", default=None, help="30m, 24h, 7d or an ISO date")
+    ps.add_argument("--limit", type=int, default=50)
+    ps.add_argument("--json", action="store_true")
+    ps.set_defaults(func=cmd_queue_list)
+    ps = qsub.add_parser("show", help="metadata and attempt history of one item")
+    ps.add_argument("id", type=int)
+    ps.add_argument("--eml", action="store_true", help="raw message to stdout")
+    ps.add_argument("--json", action="store_true")
+    ps.set_defaults(func=cmd_queue_show)
+    for verb, func, text in (("retry", cmd_queue_retry, "dead letter → pending"),
+                             ("drop", cmd_queue_drop, "delete a dead letter")):
+        ps = qsub.add_parser(verb, help=text)
+        ps.add_argument("id", type=int, nargs="?")
+        ps.add_argument("--ds", help="every dead letter of this data source")
+        ps.add_argument("--yes", action="store_true", help="confirm (scripts, --ds)")
+        ps.set_defaults(func=func)
+
+    p = sub.add_parser("schema-info", help="schema versions of queue.db and journal.db (read-only)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_schema_info)
+
+    p = sub.add_parser("schema-migrate", help="migrate queue.db and journal.db now")
+    p.set_defaults(func=cmd_schema_migrate)
+
+    p = sub.add_parser("list-dlq", help="list recent dead-letter items (JSON lines)")
     p.add_argument("--limit", type=int, default=50)
     p.set_defaults(func=cmd_list_dlq)
 
@@ -365,3 +707,22 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv if argv is not None else sys.argv[1:])
     return int(args.func(args))
+
+
+def _audit_to_syslog() -> None:
+    audit.setLevel(logging.INFO)
+    audit.propagate = False
+    if os.path.exists("/dev/log"):
+        handler: logging.Handler = logging.handlers.SysLogHandler(address="/dev/log")
+        handler.ident = "shipard-mail-router-admin: "
+    else:
+        handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(JsonFormatter())
+    audit.addHandler(handler)
+
+
+def cli_main() -> int:
+    """Console entry point: :func:`main` plus administrator actions in the
+    journal (``journalctl -t shipard-mail-router-admin``)."""
+    _audit_to_syslog()
+    return main()

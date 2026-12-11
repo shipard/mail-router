@@ -131,6 +131,14 @@ def _row_to_item(row: sqlite3.Row) -> QueueItem:
     )
 
 
+_ITEM_COLUMNS = (
+    "id", "state", "received_at", "sender_email", "recipient_email", "ds_id", "mailbox",
+    "idempotency_key", "raw_eml", "attempt_count", "next_attempt_at", "last_error",
+    "delivered_at", "delivered_message_id", "dead_letter_reason", "message_id", "size",
+    "postfix_queue_id", "picked_at", "content_pruned_at",
+)
+
+
 class Queue:
     """SQLite-backed persistent queue.
 
@@ -152,6 +160,11 @@ class Queue:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        """For read-only reports (``trace``, ``stats``) in the admin CLI."""
+        return self._conn
 
     def enqueue(
         self,
@@ -381,13 +394,82 @@ class Queue:
             "in_flight_stale": stale,
         }
 
-    def list_dead_letters(self, limit: int = 50) -> list[QueueItem]:
+    def list_items(
+        self,
+        *,
+        state: str | None = None,
+        ds_id: str | None = None,
+        since: datetime | None = None,
+        limit: int = 50,
+    ) -> list[QueueItem]:
+        """Newest first. ``raw_eml`` is not loaded (empty bytes)."""
+        where, params = ["1=1"], []
+        if state:
+            where.append("state=?")
+            params.append(state)
+        if ds_id:
+            where.append("ds_id=?")
+            params.append(ds_id)
+        if since:
+            where.append("received_at >= ?")
+            params.append(_ts(since))
+        columns = ", ".join(
+            "X'' AS raw_eml" if c == "raw_eml" else c for c in _ITEM_COLUMNS
+        )
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM queue WHERE state='dead_letter' ORDER BY id DESC LIMIT ?",
-                (limit,),
+                f"SELECT {columns} FROM queue WHERE {' AND '.join(where)}"
+                " ORDER BY id DESC LIMIT ?",
+                (*params, limit),
             ).fetchall()
         return [_row_to_item(r) for r in rows]
+
+    def list_dead_letters(self, limit: int = 50) -> list[QueueItem]:
+        return self.list_items(state="dead_letter", limit=limit)
+
+    def dead_letter_ids(self, ds_id: str) -> list[int]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id FROM queue WHERE state='dead_letter' AND ds_id=? ORDER BY id",
+                (ds_id,),
+            ).fetchall()
+        return [r["id"] for r in rows]
+
+    def retry_dead_letters(self, ids: list[int]) -> list[int]:
+        """Dead letter → pending with a clean slate (attempt history stays).
+        Rows not in ``dead_letter`` are skipped; returns the ids changed."""
+        done = []
+        with self._transaction() as conn:
+            for item_id in ids:
+                cur = conn.execute(
+                    """
+                    UPDATE queue
+                    SET state='pending', attempt_count=0, next_attempt_at=NULL,
+                        last_error=NULL, dead_letter_reason=NULL, picked_at=NULL
+                    WHERE id=? AND state='dead_letter'
+                    """,
+                    (item_id,),
+                )
+                if cur.rowcount:
+                    done.append(item_id)
+        return done
+
+    def drop_dead_letters(self, ids: list[int]) -> list[QueueItem]:
+        """Delete dead letters (attempts with them); returns what was deleted
+        (without content). Rows in any other state are skipped."""
+        dropped = []
+        with self._transaction() as conn:
+            for item_id in ids:
+                row = conn.execute(
+                    "SELECT * FROM queue WHERE id=? AND state='dead_letter'", (item_id,)
+                ).fetchone()
+                if row is None:
+                    continue
+                conn.execute("DELETE FROM queue WHERE id=?", (item_id,))
+                item = _row_to_item(row)
+                item.raw_eml = b""
+                dropped.append(item)
+        return dropped
 
     def prune(self, *, content_days: int, retention_days: int,
               now: datetime | None = None) -> dict[str, int]:

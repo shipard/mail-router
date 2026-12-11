@@ -370,6 +370,7 @@ cmd_upgrade() {
     else
         plan_line "$do_code" "pip install --no-deps (mail_router/)"
     fi
+    plan_line "$do_code" "migrate queue.db / journal.db schema (only adds, #208 U12)"
     plan_line "$do_units" "refresh systemd units + daemon-reload (deploy/systemd/)"
     plan_line "$do_restart" "systemctl restart $TARGET (timers: daemon-reload only)"
     plan_line 1 "status"
@@ -391,6 +392,13 @@ cmd_upgrade() {
     elif [[ $do_code -eq 1 ]]; then
         step "package"
         pip_install no-deps
+    fi
+    if [[ $do_code -eq 1 || $do_deps -eq 1 ]]; then
+        # Explicitly, before the restart, so that a failing migration shows
+        # here and not as three units crash-looping. Running processes of the
+        # old version keep working: a migration only adds columns and tables.
+        step "database schema"
+        admin schema-migrate | sed 's/^/    /'
     fi
     if [[ $do_units -eq 1 ]]; then
         step "systemd units"
@@ -568,6 +576,9 @@ cmd_doctor() {
         fi
     fi
 
+    # databases: schema version, read-only (#208 U12)
+    [[ $config_ok -eq 1 ]] && doctor_schema
+
     # systemd units
     local unit
     while read -r unit; do
@@ -652,6 +663,26 @@ cmd_doctor() {
     [[ $DOCTOR_FAILS -eq 0 ]]
 }
 
+doctor_schema() {
+    local schema_json line
+    # Exit 1 means a FAIL state; the JSON is printed either way.
+    schema_json="$(admin schema-info --json 2>/dev/null)" || true
+    while IFS= read -r line; do
+        case "$line" in
+            FAIL*) fail "${line#FAIL }" ;;
+            WARN*) warn "${line#WARN }" ;;
+            OK*) ok "${line#OK }" ;;
+        esac
+    done < <(json_get '"\n".join({
+        "current": "OK %(n)s schema version %(version)s",
+        "old": "WARN %(n)s schema version %(version)s, the code has %(known)s — migrated when the router starts",
+        "missing": "WARN %(path)s does not exist yet — created when the router starts",
+        "too_new": "FAIL %(n)s schema version %(version)s is newer than the code (%(known)s) — the code was downgraded: sudo shpd-mail upgrade",
+        "error": "FAIL %(path)s: %(error)s",
+    }[i["state"]] % dict(i, n=k + ".db") for k, i in d.items())' <<<"$schema_json" 2>/dev/null \
+        || echo "FAIL schema-info did not run: $schema_json")
+}
+
 doctor_main_cf() {
     local transport restrictions domains
     transport="$(postconf -h virtual_transport 2>/dev/null || true)"
@@ -711,6 +742,60 @@ cmd_lookup_sync() {
     return $rc
 }
 
+# 30m / 24h / 7d → systemd relative time (-30m); ISO dates pass through.
+journal_since() {
+    if [[ "$1" =~ ^[0-9]+[mhd]$ ]]; then
+        echo "-$1"
+    else
+        echo "${1/T/ }"
+    fi
+}
+
+# Literal text for journalctl -g (PCRE2).
+regex_escape() {
+    # shellcheck disable=SC2016 # $ is a regex character here, not an expansion
+    printf '%s' "$1" | sed 's/[][\.*^$()+?{}|/]/\\&/g'
+}
+
+cmd_trace() {
+    local args=() query="" since="24h" postfix=0 json=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --postfix) postfix=1 ;;
+            --json)
+                json=1
+                args+=("$1")
+                ;;
+            --since | --limit)
+                [[ $# -ge 2 ]] || die "trace: $1 needs a value"
+                [[ "$1" == --since ]] && since="$2"
+                args+=("$1" "$2")
+                shift
+                ;;
+            -*) die "trace: unknown option $1" ;;
+            *)
+                [[ -z "$query" ]] || die "trace: one query only ('$query', '$1')"
+                query="$1"
+                args+=("$1")
+                ;;
+        esac
+        shift
+    done
+    [[ -n "$query" ]] \
+        || die "usage: shpd-mail trace <address|<message-id>|data source|IP|queue ID> [--since 24h] [--limit N] [--json] [--postfix]"
+    [[ $postfix -eq 1 && $json -eq 1 ]] && die "trace: --postfix cannot be combined with --json"
+    [[ $postfix -eq 1 ]] && need_root "trace --postfix"
+    admin trace "${args[@]}"
+    if [[ $postfix -eq 1 ]]; then
+        # Postfix rejects some mail before it asks the policy server (foreign
+        # domain, size, TLS): only its own journal knows about those.
+        echo
+        echo "== Postfix journal since $since matching '$query'"
+        journalctl -u postfix@-.service --since "$(journal_since "$since")" --no-pager \
+            -o short-iso -g "$(regex_escape "$query")" || true
+    fi
+}
+
 usage() {
     cat <<'EOF'
 Usage: sudo shpd-mail <verb> [options]
@@ -727,10 +812,25 @@ Standard verbs (shipard:docs/services.md §4):
   logs [-f] [-n N] [--postfix]   journal of all router units (+ Postfix)
 
 Mail-router verbs:
-  stats [--json]                 queue counts, oldest pending item, stale in_flight
+  trace <query> [--since 24h] [--limit N] [--json] [--postfix]
+                                 did a message arrive and what happened to it; query =
+                                 address, <message-id>, data source, client IP or
+                                 Postfix queue ID; --postfix adds the Postfix journal (root)
+  queue list [--state S] [--ds ID] [--since 7d] [--limit N] [--json]
+                                 queue rows with metadata, no content
+  queue show <id> [--eml] [--json]
+                                 metadata and attempt history; --eml = raw message
+  queue retry <id> | --ds ID [--yes]
+                                 dead letter → pending (bulk only with --yes)
+  queue drop <id> | --ds ID [--yes]
+                                 delete a dead letter (asks, or --yes)
+  dlq [--limit N]                dead letters (= queue list --state dead_letter)
+  stats [--by-ds] [--days N] [--json]
+                                 queue counts, today's numbers, daily per data source
   lookup show <address> [--json] how an address is routed (token shown as prefix only)
   lookup-sync                    run lookup-sync now and show its result (root)
-  dlq [--limit N]                list dead-letter items
+
+--since takes 30m, 24h, 7d or an ISO date.
 
 Docs: /opt/shipard-mail-router/src/docs/README.md
 EOF
@@ -752,7 +852,9 @@ main() {
             admin lookup "$@"
             ;;
         lookup-sync) cmd_lookup_sync "$@" ;;
-        dlq) admin list-dlq "$@" ;;
+        trace) cmd_trace "$@" ;;
+        queue) admin queue "$@" ;;
+        dlq) admin queue list --state dead_letter "$@" ;;
         -h | --help | help | "") usage ;;
         *)
             usage >&2
