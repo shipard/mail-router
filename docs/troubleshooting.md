@@ -5,8 +5,8 @@ Praktický seznam problémů, na které se narazilo — seřazeno podle frekvenc
 
 **Začni vždy** `sudo shpd-mail doctor` — zkontroluje uživatele a práva,
 balíčky, venv, config a lookup, unity, bind mount, skupinu `postfix`,
-`main.cf`, sockety a dosažitelnost hostingu a u každé chyby řekne, co
-dál. Logy: `sudo shpd-mail logs -f` (`--postfix` přidá Postfix).
+`main.cf`, služby antispamu, konfiguraci rspamd, certifikát, DNS, sockety
+a dosažitelnost hostingu a u každé chyby řekne, co dál. Logy: `sudo shpd-mail logs -f` (`--postfix` přidá Postfix).
 
 ## `No such file or directory` u LMTP socketu (Postfix chroot)
 
@@ -182,11 +182,13 @@ reloadu).
 NOQUEUE: reject: RCPT from ...: 554 5.7.1 <...>: Relay access denied
 ```
 
-**Příčina:** Chybí `virtual_mailbox_domains = shipard.email` (nebo jiná tvoje
-doména) v main.cf. Bez toho Postfix nepovažuje doménu za lokální a shodí mail
-jako relay.
+**Příčina:** doména z lookupu chybí ve `virtual_mailbox_domains` v main.cf.
+Bez toho Postfix nepovažuje doménu za lokální a shodí mail jako relay.
+Typicky po nové doméně v lookupu z hostingu (`postfix_domains_out_of_sync`
+v `shpd-mail logs`).
 
-**Fix:** přidej řádek, reload postfix.
+**Fix:** `sudo shpd-mail postfix check` ukáže rozdíl,
+`sudo shpd-mail postfix apply` ho nastaví a reloadne Postfix.
 
 ## Policy server vrací DEFER pro všechno
 
@@ -442,6 +444,82 @@ body-prefix)`.
    nedequeue-uje, restart: `systemctl restart shipard-mail-router-worker`.
 
 Alert při `pending > queue_size_threshold` (default 100) pošle mail adminovi.
+
+## Falešně pozitivní spam
+
+**Symptom:** odesílatel hlásí `554 5.7.1 Spam message rejected`, nebo
+zpráva dorazila do zdroje dat s `X-Spam: Yes`, a spam to není.
+
+**Diagnóza:**
+
+```bash
+sudo shpd-mail trace alice@example.org --since 2d   # skóre a hlavní symboly
+sudo grep <queue ID> /var/log/rspamd/rspamd.log      # všechny symboly se skóre
+```
+
+Symptomy ukážou, co skóre vyhnalo: RBL (adresa odesílatele na
+blacklistu), `R_SPF_FAIL`/`DMARC_POLICY_REJECT` (chyba v DNS odesílatele),
+`MIME_BAD_EXTENSION`, `BAYES_SPAM` …
+
+**Fix** — vždy v `/etc/rspamd/override.d/` nebo v mapách, nikdy
+v `local.d/` (ten přepíše upgrade):
+
+- Jednorázově odesílatel s rozbitým DNS: řekni mu, ať si SPF/DMARC opraví;
+  zpráva odmítnutá při SMTP se odesílateli vrátila, nic se neztratilo.
+- Trvalá výjimka pro odesílatele nebo jeho server: modul `multimap`
+  (whitelist podle `from`, IP nebo domény) v `/etc/rspamd/local.d/`
+  **pod jiným jménem**, než jsou soubory routeru (např.
+  `multimap.conf` — router ho nevlastní), pak `rspamadm configtest`
+  a `systemctl restart rspamd`.
+- Prahy (`reject = 15`, `add_header = 6`) patří routeru; změna pro celý
+  stroj = změna `deploy/rspamd/local.d/actions.conf` v repu (rozhodnutí
+  #208 D15), ne úprava na stroji.
+
+Router samotný o spamu nerozhoduje — `shpd-mail queue`, `dlq` ani
+`retry` tu nepomohou, zpráva do fronty nikdy nedorazila.
+
+## ClamAV a paměť
+
+**Symptom:** hosting hlásí `router_service_down` pro `clamd`, `status`
+ukazuje `clamav-daemon.service` jako `failed`; v `journalctl -k`
+`Out of memory: Killed process … (clamd)`.
+
+**Příčina:** `clamd` drží signatury v paměti — kolem 1 GB RSS, při
+obnově signatur (`freshclam` → reload) chvíli i víc. Na stroji pod 2 GB
+RAM nebo s limitem kontejneru se nevejde. Pošta mezitím prochází
+neskenovaná (`CLAM_VIRUS_FAIL`), nic se neztrácí.
+
+**Fix:**
+
+- Víc paměti pro stroj nebo kontejner, pak
+  `sudo systemctl restart clamav-daemon`.
+- Nebo antivir vypnout: v `config.yaml` `antispam: {antivirus: false}`
+  a `sudo shpd-mail install` — ClamAV se zastaví a vypne, rspamd přestane
+  skenovat a report i `doctor` ho přestanou hlídat.
+- `ConcurrentDatabaseReload no` v `/etc/clamav/clamd.conf` sníží špičku
+  při reloadu signatur (za cenu krátké pauzy ve skenování).
+
+## Zastaralé signatury ClamAV
+
+**Symptom:** `clamd` běží, ale nové viry neodmítá; v `journalctl -u
+clamav-daemon` `This ClamAV installation is OUTDATED` nebo
+`Database ... is older than 7 days`.
+
+**Diagnóza:**
+
+```bash
+systemctl status clamav-freshclam              # běží? (report: freshclam)
+journalctl -u clamav-freshclam -n 50 --no-pager
+ls -la /var/lib/clamav/                        # stáří daily.cvd / daily.cld
+```
+
+**Příčina:** `freshclam` neběží, nebo nedosáhne na `database.clamav.net`
+(firewall, DNS, rate limit CDN — `429` v logu znamená příliš časté
+stahování, typicky po ručním opakovaném spouštění).
+
+**Fix:** `sudo systemctl restart clamav-freshclam`; při `429` počkej
+(freshclam si sám prodlouží interval). Signatury se nahrají bez restartu
+`clamd` (`SelfCheck`).
 
 ## Po reboot kontejneru mail-router nestartuje
 

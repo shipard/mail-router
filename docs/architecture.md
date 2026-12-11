@@ -17,9 +17,12 @@
                └───────┬───────┘── verdikty (dávkou) → journal.db
                        │ lookup.json → OK / REJECT
                        ↓
-               ┌───────────────┐   virtual_transport = lmtp:unix:…/lmtp.sock
-               │   Postfix     │
-               └───────┬───────┘
+               ┌───────────────┐   DATA
+               │   Postfix     │── smtpd_end_of_data_restrictions → policy
+               │               │   (vždy DUNNO, queue ID → journal.db)
+               │               │── smtpd_milters → rspamd :11332
+               └───────┬───────┘   (Redis, unbound, ClamAV) → 554 / X-Spam*
+                       │ virtual_transport = lmtp:unix:…/lmtp.sock
                        │ LMTP
                        ↓
                ┌───────────────┐
@@ -75,6 +78,40 @@ mluví jen přes soubory a databáze, nikdy přímo:
 | `lookup-sync` | à 2 min, volitelný | `GET /_hosting/mail/lookup` → validace → atomický zápis `lookup.json` (D4) |
 | `prune` | denně | úklid obsahu a metadat podle uchování (U8) |
 | `report` | à 5 min, volitelný | stav a denní počty → `POST /_hosting/mail/report` (#208 D9–D14) |
+
+## Antispam před routerem (#208 D15–D22)
+
+Kontrolu spamu a virů dělá **rspamd jako milter Postfixu**, ne router:
+router zůstává bez obsahové logiky a zprávu dostane až po verdiktu.
+
+- **Kdy:** milter vyhodnotí zprávu po DATA, ještě během SMTP. Spam
+  (skóre ≥ 15) a virus Postfix odmítne `554 5.7.1` — odesílající server
+  dostane odmítnutí, žádná zpráva se neztratí potichu. Skóre ≥ 6 projde
+  s `X-Spam: Yes` (D15). Greylisting je vypnutý.
+- **Hlavičky (D22):** rspamd přidá `X-Spamd-Result`, `X-Spamd-Bar`
+  a `X-Spam` a jejich stejnojmenné kopie ze vstupu odstraní. Shipard jim
+  proto může věřit (#211).
+- **Antivir (D16):** modul `antivirus` přes socket `clamd`, jen přílohy.
+  Selhání skeneru zprávu neodmítne. `antispam.antivirus: false` ho vypne
+  bez změny `main.cf`.
+- **Výpadek:** `milter_default_action = accept` — když rspamd neběží,
+  pošta prochází neskenovaná místo toho, aby stála. Hosting to uvidí
+  v reportu (`services`, D20).
+- **Konfigurace** je v repu (`deploy/rspamd/local.d/`), `install`
+  a `upgrade` ji kopírují, `doctor` hlídá rozdíl. Prahy jsou
+  v `actions.conf`, ne v kódu. Klíče `main.cf` počítá
+  `mail_router.postfix.desired_keys()` pro `postfix check`, `apply`
+  i `doctor` (D17).
+- **Pořadí v Postfixu** (ověřeno na 3.10.6): `smtpd_end_of_data_restrictions`
+  se vyhodnotí **před** verdiktem milteru. Policy tedy zapíše
+  END-OF-MESSAGE i pro zprávu, kterou rspamd vzápětí odmítne — podle
+  toho `trace` pozná zprávu odmítnutou antispamem (zápis z fáze DATA bez
+  řádku fronty).
+
+Router se rspamd nemluví při příjmu vůbec; jen `trace` čte historii
+z controlleru `127.0.0.1:11334` (`mail_router/rspamd.py`, U38). rspamd
+3.8 v historii queue ID nemá, `trace` zprávu hledá podle odesílatele,
+příjemců a času.
 
 ### Report do hostingu (#208 D9–D14)
 
@@ -168,7 +205,7 @@ Na otázku „dorazila zpráva od X pro zdroj dat Y?“ odpovídá
 | Databáze | Kdo píše | Co v ní je |
 |---|---|---|
 | `queue.db` | receiver, worker | `queue` (zpráva + metadata), `attempts` (každé volání zdroje dat) |
-| `journal.db` | policy | `rcpt_verdicts` (verdikt každého RCPT TO, i odmítnutí) |
+| `journal.db` | policy | `rcpt_verdicts` (verdikt každého RCPT TO, i odmítnutí), `eod_records` (dotaz END-OF-MESSAGE: queue ID, počet příjemců, velikost) |
 
 Policy musí odpovídat okamžitě; kdyby psala do `queue.db`, čekala by na
 zámek fronty (`BEGIN IMMEDIATE` workera) i na disk. Proto má vlastní
@@ -215,15 +252,28 @@ Klíčem je **queue ID Postfixu**:
   Když nejvyšší `Received:` není od Postfixu (např. jiný filtr před
   routerem), queue ID je `NULL`.
 
-**Zpráva pro jediného příjemce** (nejčastější případ) proto queue ID
-v policy nemá vůbec — není žádný další RCPT, který by ho přinesl.
-Takovou zprávu, a obecně každou, kde ID na jedné ze stran chybí (zpráva
-bez Postfixové hlavičky, verdikty z doby před upgradem), `trace` páruje
-podle odesílatele, příjemce a času (±2 min) a výsledek označí jako odhad.
-Řádek fronty, jehož queue ID patří jiné transakci, se odhadem nepřiřadí.
-Přesné spojení i pro jednoho příjemce by vyžadovalo druhý dotaz na
-policy ve fázi DATA (`smtpd_data_restrictions`, tam `queue_id` už je)
-— úprava `main.cf`, mimo etapu 2.
+**Zpráva pro jediného příjemce** (nejčastější případ) queue ID
+z fáze RCPT nemá — není žádný další RCPT, který by ho přinesl. Proto se
+Postfix ptá policy podruhé, ve fázi END-OF-MESSAGE
+(`smtpd_end_of_data_restrictions`, #208 D19, U37):
+
+- Tam `queue_id` už je, se stejným `instance` jako verdikty RCPT. Policy
+  zapíše `instance`, `queue_id`, `recipient_count` a `size` do tabulky
+  `eod_records` (tímtéž dávkovým bufferem jako verdikty) a **vždy**
+  odpoví `DUNNO` — o zprávě jako celku router nerozhoduje, chyba deníku
+  odpověď nemění.
+- `trace` vezme queue ID transakce z `eod_records` a spáruje každý
+  verdikt s řádkem fronty přesně.
+- Stejně tak `DUNNO` dostane každý jiný stav než RCPT.
+
+Kde ID na jedné ze stran chybí (zpráva bez Postfixové hlavičky, záznamy
+z doby před 0.4.0), `trace` páruje podle odesílatele, příjemce a času
+(±2 min) a výsledek označí jako odhad. Řádek fronty, jehož queue ID
+patří jiné transakci, se odhadem nepřiřadí.
+
+Ověřeno 2026-12-11 (Postfix 3.10.6): zpráva pro jednoho příjemce dává
+dotaz END-OF-MESSAGE s `queue_id`, `recipient=<adresa>`,
+`recipient_count=1` a `size`; pro více příjemců je `recipient` prázdný.
 
 Ověřeno na Postfixu 3.10.6 (Ubuntu 26.04 LTS, 2026-12-11): zpráva pro
 tři příjemce → tři verdikty se stejným `instance`, `queue_id` prázdné
@@ -245,7 +295,7 @@ ID, s „no policy verdict“. Testovat policy je proto nutné z adresy mimo
 |---|---|---|
 | obsah doručené zprávy (`raw_eml`) | doručení + `queue.prune_delivered_days` (7) | prune: obsah vymaže, nastaví `content_pruned_at`, řádek zůstane |
 | řádek doručené zprávy + jeho pokusy | doručení + `journal.retention_days` (30) | prune (pokusy přes `ON DELETE CASCADE`) |
-| verdikty policy | `journal.retention_days` (30) | prune |
+| verdikty policy a záznamy fáze DATA | `journal.retention_days` (30) | prune |
 | `pending`, `in_flight`, `dead_letter` | dokud se nevyřeší | nikdy automaticky; dead letter jen `queue retry` / `queue drop` |
 
 `journal.retention_days` musí být ≥ `queue.prune_delivered_days` (jinak
@@ -269,6 +319,7 @@ z doby před verzováním má `user_version = 0` a migrace 1 ji díky
 | `queue.db` | 1 | původní schéma |
 | `queue.db` | 2 | `message_id`, `size`, `postfix_queue_id`, `picked_at`, `content_pruned_at`, tabulka `attempts`, indexy pro `trace` |
 | `journal.db` | 1 | `rcpt_verdicts` |
+| `journal.db` | 2 | tabulka `eod_records` (U37) |
 
 `shpd-mail upgrade` migruje explicitně (`admin schema-migrate`) před
 restartem. Databázi **novější než kód** (návrat na starší commit) procesy
@@ -294,6 +345,14 @@ operace volá přes `venv/bin/shipard-mail-router-admin`
   report do hostingu; oba nad stejnými dotazy.
 - **Stav fronty a lookupu** (`mail_router.status`) sdílí `status`,
   `config-check` a report do hostingu.
+- **Klíče `main.cf`** počítá `mail_router.postfix.desired_keys()` —
+  jednou pro `postfix check`, `postfix apply` i `doctor`.
+- **Služby stroje** (Postfix, rspamd, Redis, unbound, ClamAV) vyjmenovává
+  `mail_router.report.antispam_services()` — pro report, `status`
+  i `doctor`.
+- **Konfiguraci rspamd** (`mail_router.rspamd`) zapisuje `install`
+  a `upgrade` a porovnává `doctor`; `antivirus.conf` jediný závisí na
+  `config.yaml`.
 - **Instalace** je needitovatelná (`pip install <src>`): běžící procesy
   nikdy nevidí pracovní strom uprostřed `git pull`. `upgrade` podle diffu
   rozhodne, co přeinstalovat a jestli restartovat.
@@ -306,4 +365,4 @@ Viz `tasks/phase1.md` §1. Klíčové odložené položky:
 - Prometheus metrics (alerty místo nich)
 - Outbound mail (samostatná fáze)
 - Scope‑limited API keys (shpd follow-up)
-- Antivir — očekává se na straně Postfixu (amavisd).
+- Učení Bayes, DKIM a odchozí pošta (#204).

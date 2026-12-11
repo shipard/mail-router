@@ -29,7 +29,7 @@ sudo git clone https://github.com/shipard/mail-router /opt/shipard-mail-router/s
 ```
 
 `install` je idempotentní a službu nestartuje — na konci vypíše další
-kroky (config, `main.cf` Postfixu, start). Pak už jen `sudo shpd-mail
+kroky (config, `shpd-mail postfix apply` pro `main.cf`, start). Pak už jen `sudo shpd-mail
 <verb>`: `status`, `doctor`, `upgrade`, `logs`, `stats`, … (`--help`).
 
 Podrobně: [`deploy/README.md`](deploy/README.md).

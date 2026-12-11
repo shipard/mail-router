@@ -25,6 +25,11 @@ Queue:
   (viz níže). Počítá se od převzetí workerem (`picked_at`).
 - `dead_letter` — ideálně 0; > 0 vyžaduje pozornost.
 
+Sekce `Mail services` ukazuje Postfix, rspamd, Redis, unbound a (se
+zapnutým antivirem) ClamAV — tytéž služby posílá report do hostingu.
+U neaktivní služby je napsáno, co to znamená pro poštu; postup je
+v [Antispam a antivir](#antispam-a-antivir).
+
 Když `dead_letter > 0`, přečti si, co v DLQ uvízlo:
 
 ```bash
@@ -135,7 +140,10 @@ Jak číst:
 | `OK`, `queue #… pending` | čeká na další pokus | řádek `attempt` ukáže chybu; `next attempt` kdy |
 | `OK`, `queue #… dead_letter` | doručení vzdáno | [Dead-letter replay](#dead-letter-replay) |
 | `OK`, `not in the queue` | policy přijala, receiver zprávu nemá (zatím nedoručil Postfix, nebo už je smazaná úklidem) | `shpd-mail logs --postfix` |
-| `(estimate: …)` | verdikt a zprávu nespojilo queue ID, jen odesílatel, příjemce a čas — u zprávy pro jednoho příjemce vždy (policy queue ID nedostane) | běžné; při pochybnosti porovnej Message-ID přes `queue show` |
+| `antispam (rspamd): reject, score … virus: …` / `symbols: …` | zprávu odmítl antispam při SMTP (spam nebo virus), odesílající server dostal `554` | [Proč byla zpráva odmítnuta](#proč-byla-zpráva-odmítnuta) |
+| `antispam (rspamd): no action …` / `add header …` | antispam zprávu pustil, do routeru ale nedorazila | `mailq`; `trace --postfix` |
+| `… never reached the router — most likely refused by the antispam` | Postfix zprávu převzal po DATA, do fronty se nedostala a v historii rspamd není (krátká historie, GTUBE se do ní nezapisuje) | `trace --postfix` ukáže `milter-reject` s důvodem |
+| `(estimate: …)` | verdikt a zprávu nespojilo queue ID, jen odesílatel, příjemce a čas — jen u záznamů z doby před 0.4.0 (bez dotazu policy ve fázi DATA) nebo když `main.cf` nemá `smtpd_end_of_data_restrictions` | `shpd-mail postfix check` |
 | `client ? (no policy verdict)` | zpráva přišla z `mynetworks` (localhost), Postfix se policy neptal | v pořádku u lokálních testů; jinak `shpd-mail logs` (`journal_write_failed`) |
 | `nothing for …` | router o zprávě neví | `--postfix` níže |
 
@@ -152,6 +160,132 @@ textem. Když nenajde nic ani tam, zpráva na tento server vůbec nedorazila
 
 `--since` bere `30m`, `24h` (výchozí), `7d` nebo datum ISO; deník sahá
 nejdál `journal.retention_days` (30 dní). `--json` pro skripty.
+
+**Zpráva pro jednoho příjemce** se páruje přesně: policy dostane druhý
+dotaz ve fázi END-OF-MESSAGE (`smtpd_end_of_data_restrictions`), který
+už queue ID má, a uloží ho k transakci (`docs/architecture.md` →
+Propojení verdiktu a zprávy). Odpověď na ten dotaz je vždy `DUNNO`.
+
+## Antispam a antivir
+
+Před routerem běží rspamd jako milter Postfixu s Redisem, unboundem
+a ClamAV (#208 D15–D22). Instalaci a soubory, které router vlastní,
+popisuje `deploy/README.md` → Antispam a antivir.
+
+### První instalace
+
+```bash
+sudo /opt/shipard-mail-router/src/bin/shpd-mail install   # balíky, rspamd, ClamAV, hook certbotu
+sudo shpd-mail postfix check                               # co se v main.cf změní
+sudo shpd-mail postfix apply                               # záloha main.cf, nastavení, reload
+sudo shpd-mail doctor
+```
+
+Pak certifikát (TLS níže), do `config.yaml` `postfix.tls_cert`
+a `postfix.tls_key` a znovu `postfix apply`.
+
+### `postfix check` a `postfix apply`
+
+`check` vypíše spravované klíče, které se liší (`klíč: teď → má být`),
+a skončí exit 1. `apply` je nastaví: záloha
+`/etc/postfix/main.cf.shpd-mail-<čas>`, `postconf -e` jen u rozdílů,
+`postfix check` (při chybě vrátí zálohu), `systemctl reload postfix`.
+Ruční změnu spravovaného klíče `apply` vrátí; vlastní nastavení patří
+do ostatních klíčů `main.cf`. Spusť ho po:
+
+- nové doméně v lookupu (lookup-sync zaloguje
+  `postfix_domains_out_of_sync`, `doctor` hlásí rozdíl),
+- změně sekce `postfix:` v `config.yaml` (certifikát, velikost),
+- upgradu, který přidá spravovaný klíč (`doctor` to ukáže).
+
+### TLS
+
+Certifikát se vydává na jméno stroje (Postfix `myhostname`), ručně
+a jednou; certbot ho pak sám obnovuje (`certbot.timer`) a deploy hook
+`/etc/letsencrypt/renewal-hooks/deploy/shpd-mail-postfix` reloadne
+Postfix. Ověření jména jde přes port 80, ten musí být na chvíli
+dosažitelný zvenku:
+
+```bash
+sudo certbot certonly --standalone -d <jméno stroje>
+```
+
+Do `config.yaml`:
+
+```yaml
+postfix:
+  tls_cert: /etc/letsencrypt/live/<jméno stroje>/fullchain.pem
+  tls_key:  /etc/letsencrypt/live/<jméno stroje>/privkey.pem
+```
+
+a `sudo shpd-mail postfix apply`. `doctor` čte certifikát: méně než 14 dní
+do konce platnosti je FAIL (obnova nefunguje — `systemctl status
+certbot.timer`, `certbot renew --dry-run`), méně než 30 dní WARN,
+certifikát bez jména `myhostname` WARN.
+
+### DNS
+
+Záznamy, které doména z lookupu potřebuje (jména jsou příklady):
+
+| Záznam | Hodnota | Proč |
+|---|---|---|
+| `MX` domény | `10 <jméno stroje>.` | pošta pro doménu chodí sem |
+| `A`/`AAAA` jména stroje | veřejná adresa | cíl MX |
+| `PTR` veřejné adresy | `<jméno stroje>.` | odesílající servery reverzní záznam nekontrolují, ale bez něj vypadá stroj jako domácí připojení |
+| `TXT` domény (SPF) | `v=spf1 -all` | doména sama nic neposílá — cizí server, který se za ni vydává, neprojde |
+| `TXT` `_dmarc.<doména>` | `v=DMARC1; p=reject` | totéž pro hlavičku `From:` |
+
+SPF `-all` a DMARC `p=reject` platí pro doménu, která **neposílá**.
+Odchozí pošta (#204) bude potřebovat jiné hodnoty.
+
+`doctor` pro každou doménu z lookupu ověří přes `dig`, že MX ukazuje na
+`myhostname`, a reverzní záznam veřejné adresy `myhostname`. Odchylka je
+jen WARN — DNS se může spravovat jinde záměrně.
+
+### Hosting hlásí `rspamd` nebo `clamd` neaktivní
+
+Nález `router_service_down` znamená, že služba z reportu není `active`.
+Co to dělá s poštou:
+
+| Služba | Když neběží |
+|---|---|
+| `postfix` | stroj nepřijímá poštu, odesílatelé to zkoušejí znovu |
+| `rspamd` | pošta prochází **bez kontroly** spamu a virů (`milter_default_action = accept`) |
+| `redis` | rspamd jede bez cache a historie (`trace` antispam nenajde) |
+| `unbound` | DNS kontroly rspamd (RBL, SPF) selhávají, skóre je méně přesné |
+| `clamd` | přílohy se neskenují, zprávy procházejí (`CLAM_VIRUS_FAIL` v historii) |
+| `freshclam` | signatury virů stárnou |
+
+```bash
+sudo shpd-mail status                         # Mail services
+journalctl -u rspamd -n 100 --no-pager        # nebo clamav-daemon, redis-server, unbound
+sudo systemctl restart rspamd                 # po opravě
+sudo rspamadm configtest                      # po vlastní úpravě v override.d/
+```
+
+`clamd` nejčastěji spadne pro nedostatek paměti (ClamAV potřebuje kolem
+1 GB) — viz `docs/troubleshooting.md` → ClamAV a paměť.
+
+### Proč byla zpráva odmítnuta
+
+```bash
+sudo shpd-mail trace alice@example.org --postfix --since 2d
+```
+
+- Řádek `antispam (rspamd): reject, score 16.2 / 15  symbols: …` — spam;
+  hlavní symboly říkají proč (RBL, Bayes, SPF, …). Falešně pozitivní
+  zprávy: `docs/troubleshooting.md` → Falešně pozitivní spam.
+- `virus: Eicar-Signature` — ClamAV našel virus v příloze.
+- Zpráva v historii rspamd není (historie drží posledních 200 zpráv
+  v Redisu, testovací vzor GTUBE se do ní nezapisuje): `--postfix`
+  ukáže řádek `milter-reject: END-OF-MESSAGE … 5.7.1 <důvod>`.
+- Celou historii vypíše controller rspamd jen z localhostu:
+  `curl -s http://127.0.0.1:11334/history | python3 -m json.tool`.
+  Obsahuje předměty zpráv — nikam ji neposílej.
+
+Podrobný log rspamd (`/var/log/rspamd/rspamd.log`) má u každé zprávy
+`qid` Postfixu, takže jde dohledat i starší zprávu:
+`sudo grep <queue ID> /var/log/rspamd/rspamd.log`.
 
 ## Inspekce queue
 
@@ -496,13 +630,20 @@ Klíčové eventy (hledej `msg=...`):
 | `report_failed`    | Report neodešel: síť, timeout, 5xx nebo 404 (`reason`, `status`) — exit 0, příště znovu. |
 | `report_rejected`  | Hosting report odmítl (401, 413, 422; `status`, `code`, `details`) — exit 1. [Report do hostingu](#report-do-hostingu). |
 | `report_build_failed` | Report nešel sestavit (databáze, schéma) — exit 1. |
-| `queue_pruned`     | Denní úklid: `content_pruned` zpráv bez obsahu (starší než `content_days`), `rows_deleted` řádků a `attempts_deleted` pokusů, `verdicts_deleted` verdiktů (starší než `retention_days`). `deleted` = `rows_deleted` (dřívější název pole). |
+| `queue_pruned`     | Denní úklid: `content_pruned` zpráv bez obsahu (starší než `content_days`), `rows_deleted` řádků a `attempts_deleted` pokusů, `verdicts_deleted` verdiktů a `eod_records_deleted` záznamů fáze DATA (starší než `retention_days`). `deleted` = `rows_deleted` (dřívější název pole). |
+| `policy_end_of_message` | Dotaz policy ve fázi END-OF-MESSAGE (`instance`, `queue_id`, `recipient_count`, `size`) — jen na DEBUG; odpověď vždy `DUNNO`. |
+| `postfix_domains_out_of_sync` | lookup-sync: `hosts` nového lookupu a `virtual_mailbox_domains` Postfixu se liší (`missing_in_postfix`, `extra_in_postfix`) — `sudo shpd-mail postfix apply`. |
+| `postfix_domains_unknown` | lookup-sync nemohl zjistit domény Postfixu (`postconf` chybí) — jen DEBUG. |
+| `postfix_applied`  | `shpd-mail postfix apply` změnil klíče `main.cf` (`keys`, `backup`). Identifikátor `shipard-mail-router-admin`. |
+| `postfix_apply_failed` | `postfix apply` selhal (`err`); `main.cf` vrácen ze zálohy. Identifikátor `shipard-mail-router-admin`. |
+| `rspamd_config_installed` | `install`/`upgrade` přepsal soubory v `/etc/rspamd/local.d/` (`files`). Identifikátor `shipard-mail-router-admin`. |
 | `queue_retried`    | Správce vrátil dead letter do fronty (`id`, `ds_id`, `reason`). Identifikátor `shipard-mail-router-admin`. |
 | `queue_dropped`    | Správce smazal dead letter (`id`, `ds_id`, `reason`). Identifikátor `shipard-mail-router-admin`. |
 | `schema_too_new`   | Databáze má novější schéma než kód (návrat na starší verzi) — proces skončil. |
 
-`queue_retried` a `queue_dropped` zapisuje CLI, ne služba — `shpd-mail
-logs` je neukáže, hledej `journalctl -t shipard-mail-router-admin`.
+`queue_retried`, `queue_dropped`, `postfix_applied`, `postfix_apply_failed`
+a `rspamd_config_installed` zapisuje CLI, ne služba — `shpd-mail logs` je
+neukáže, hledej `journalctl -t shipard-mail-router-admin`.
 
 **Zdravý log při provozu** vypadá jako: `lookup_loaded` (při startu), pak stream
 `mail_enqueued`, `processing`, `delivered`, sem tam `policy_verdict` s odmítnutím.
@@ -533,6 +674,12 @@ Před tím, než pustíš na router externí maily, projdi tyto scénáře:
       (`queue_pruned` v `shpd-mail logs`).
 - [ ] **Trace** — pošli zprávu na existující a na neexistující zdroj dat;
       `shpd-mail trace <odesílatel>` ukáže doručení i odmítnutí s důvodem.
+- [ ] **Spam a virus** — GTUBE a EICAR z cizího stroje (`deploy/README.md`
+      → Smoke test) skončí `554` při SMTP, `trace` řekne proč.
+- [ ] **Podvržené hlavičky** — zpráva s `X-Spam: No` a vlastním
+      `X-Spamd-Result` dorazí do zdroje dat jen s hlavičkami rspamd.
+- [ ] **clamd stojí** — `systemctl stop clamav-daemon`, zpráva s přílohou
+      projde, `status` a report hlásí `clamd` neaktivní.
 
 ## Deinstalace (pro potřeby čisté re-instalace)
 
@@ -542,8 +689,17 @@ systemctl disable --now shipard-mail-router.target \
     shipard-mail-router-lookup-sync.timer shipard-mail-router-prune.timer \
     shipard-mail-router-report.timer
 
-# 2. Postfix back to default (otevři main.cf, odstraň blok shipard-mail-router)
+# 2. Postfix: vrátit main.cf z první zálohy `postfix apply`, nebo ručně
+#    odebrat spravované klíče (deploy/README.md → Postfix)
+ls /etc/postfix/main.cf.shpd-mail-*
 systemctl reload postfix
+
+# 2a. Konfigurace rspamd a hook certbotu, které patří routeru
+#     (balíky rspamd, ClamAV, … zůstanou; apt purge podle potřeby)
+rm -f /etc/rspamd/local.d/{actions,greylist,redis,milter_headers,antivirus}.conf \
+      /etc/rspamd/local.d/{options,worker-proxy}.inc
+rm -f /etc/letsencrypt/renewal-hooks/deploy/shpd-mail-postfix
+systemctl restart rspamd
 
 # 3. Backup queue a deníku, kdyby něco (služby stojí, cp stačí):
 cp /var/lib/shipard-mail-router/queue.db /tmp/queue-$(date +%F).db

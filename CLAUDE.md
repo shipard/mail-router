@@ -4,8 +4,9 @@
 
 Runtime služba, která přijímá poštu pro zdroje dat Shipardu
 (`<zdroj dat>[+|--<schránka>]@<doména>`) a doručuje ji do nich přes HTTP
-API. Python 3.11+, `aiosmtpd` (LMTP), `httpx`, `pyyaml`; Postfix před ní,
-SQLite fronta mezi příjmem a doručením. Standard komponenty:
+API. Python 3.11+, `aiosmtpd` (LMTP), `httpx`, `pyyaml`; Postfix před ní
+s rspamd jako milterem (Redis, unbound, ClamAV), SQLite fronta mezi
+příjmem a doručením. Standard komponenty:
 `shipard:docs/services.md` (runtime služba, kap. 2–9, 12–13).
 
 Design issue: [#208](https://github.com/shipard/shipard/issues/208)
@@ -48,7 +49,8 @@ Kontrakty žijí **v hlavním repu**, tady se nekopírují a nemění:
 ```
 bin/shpd-mail        # CLI pro správce (bash): install, upgrade, status, doctor, …
 mail_router/
-├── policy.py        # policy server Postfixu (verdikt RCPT, jen lookup, žádná síť)
+├── policy.py        # policy server Postfixu (verdikt RCPT, jen lookup, žádná síť;
+│                    #   END-OF-MESSAGE → vždy DUNNO, queue ID do deníku)
 ├── receiver.py      # LMTP receiver → zápis do fronty, 250 až po COMMIT
 ├── worker.py        # fronta → parser → client, backoff, dead letter, upozornění
 ├── queue.py         # SQLite fronta (WAL, BEGIN IMMEDIATE, idempotence, historie pokusů)
@@ -60,7 +62,11 @@ mail_router/
 ├── address.py       # rozbor adresy <zdroj dat>[+|--<schránka>]@doména
 ├── lookup.py        # lookup.json s reloadem podle mtime
 ├── lookup_sync.py   # oneshot: lookup z hostingu, validace, atomický zápis
-├── report.py        # oneshot: report stavu a denních počtů do hostingu (§5.3a)
+├── report.py        # oneshot: report stavu a denních počtů do hostingu (§5.3a);
+│                    #   seznam služeb stroje (Postfix, rspamd, …) pro report/status/doctor
+├── postfix.py       # spravované klíče main.cf: postfix check|apply, doctor, lookup-sync
+├── rspamd.py        # soubory /etc/rspamd/local.d/ z repa, historie rspamd pro trace
+├── tls.py, dns.py   # doctor: certifikát Postfixu (openssl), MX a PTR (dig)
 ├── parser.py        # MIME → ParsedEmail
 ├── client.py        # HTTP klient /_mail/incoming
 ├── alerts.py        # e-mailová upozornění s throttlingem
@@ -68,10 +74,17 @@ mail_router/
 ├── cli.py           # entry pointy procesů
 ├── admin.py         # shipard-mail-router-admin: datové podpříkazy pro shpd-mail
 └── models.py, logging_setup.py
-deploy/              # packages.txt, šablony configu a lookupu, systemd unity, main.cf, fstab
+deploy/              # packages.txt, šablony configu a lookupu, systemd unity, fstab,
+                     # rspamd/local.d/ (vlastní router), letsencrypt/ (deploy hook)
 scripts/             # tasks-index.py, check-sensitive.py (kopie z hlavního repa)
 tests/unit/, tests/integration/, tests/fakes/
 ```
+
+Mimo repo router zapisuje jen do vyjmenovaných souborů: `/etc/rspamd/local.d/`
+(soubory z `deploy/rspamd/local.d/`), deploy hook certbotu
+`/etc/letsencrypt/renewal-hooks/deploy/shpd-mail-postfix`, spravované klíče
+`/etc/postfix/main.cf` (jen `shpd-mail postfix apply`, se zálohou), fstab
+bind mount a skupinu `postfix`.
 
 Závislosti tečou jedním směrem: `bin/shpd-mail` → `admin` / systemd;
 `cli`, `admin` → procesy (`policy`, `receiver`,
@@ -168,5 +181,6 @@ Konkrétní adresy strojů a id zdrojů dat do commitovaných souborů nepiš.
    (hotovo)
 3. ~~`tasks/hosting-report.md` — report stavu a denních počtů do hostingu (D4, D9–D14)~~
    (hotovo)
-4. nasazení s doménou `shpd.cz` a antispam (D7)
+4. ~~`tasks/antispam-postfix.md` — antispam, antivir a správa Postfixu (D7, D15–D22)~~
+   (hotovo; nasazení s doménou `shpd.cz` zbývá — člověk s chatem)
 5. doručení do starého Shipardu (D6)

@@ -1,18 +1,20 @@
 # Deployment — shipard-mail-router
 
-Čistý kontejner s Ubuntu 26.04 LTS → funkční mail-router. Všechno, co jde
-udělat skriptem, dělá `shpd-mail install`; ručně zůstává DNS, TLS
-a `main.cf` Postfixu.
+Čistý kontejner s Ubuntu 26.04 LTS → funkční mail-router s antispamem
+a antivirem před sebou. Všechno, co jde udělat skriptem, dělá
+`shpd-mail install` a `shpd-mail postfix apply`; ručně zůstává DNS
+a vydání certifikátu.
 
 ## 1. Prerekvizity
 
-Nakonfiguruj DNS: `mail.shipard.email` a `MX` pro `shipard.email` směrují
-na IP tohoto kontejneru. TLS cert přes certbot:
-
-```bash
-sudo apt-get install -y certbot
-sudo certbot certonly --standalone -d mail.shipard.email
-```
+- **Paměť:** ClamAV si bere kolem 1 GB RAM a rspamd zhruba 0,5 GB. Na
+  menším stroji vypni antivir (`antispam.antivirus: false`, viz §3).
+- **Jméno stroje a DNS:** stroj má veřejné jméno (Postfix `myhostname`),
+  MX záznamy domén z lookupu ukazují na něj a jeho adresa má reverzní
+  záznam zpátky na totéž jméno. Záznamy obecně popisuje
+  `docs/operations.md` → DNS.
+- **Certifikát** se vydává až po instalaci (certbot nainstaluje `install`),
+  viz `docs/operations.md` → TLS.
 
 ## 2. Instalace
 
@@ -37,15 +39,26 @@ Klon musí ležet v `/opt/shipard-mail-router/src` — z něj dělá `upgrade`
 - nainstaluje systemd unity z [`systemd/`](systemd/) a udělá `daemon-reload`,
 - přidá bind mount socketů do chrootu Postfixu do `/etc/fstab`
   (připojí ho, jen když ještě připojený není) a přidá uživatele `postfix`
-  do skupiny `shipard-mail-router`.
+  do skupiny `shipard-mail-router`,
+- zkopíruje konfiguraci rspamd z [`rspamd/local.d/`](rspamd/local.d/)
+  do `/etc/rspamd/local.d/` a při změně rspamd restartuje (viz
+  [Antispam](#4a-antispam-a-antivir)),
+- podle `antispam.antivirus` zapne, nebo zastaví a vypne ClamAV
+  (`clamav-daemon`, `clamav-freshclam`),
+- nainstaluje deploy hook certbotu
+  `/etc/letsencrypt/renewal-hooks/deploy/shpd-mail-postfix`
+  (z [`letsencrypt/`](letsencrypt/)), který po obnově certifikátu
+  reloadne Postfix.
 
-**Službu nespouští** a na konci vypíše další kroky.
+**Službu nespouští** a `main.cf` Postfixu nemění — na konci vypíše další
+kroky, mezi nimi `shpd-mail postfix apply`.
 
 ## 3. Konfigurace
 
 ### `/etc/shipard-mail-router/config.yaml`
 
-Defaultní hodnoty jsou dobré; nastav `alerts.to_addresses`. Ověření:
+Defaultní hodnoty jsou dobré; nastav `alerts.to_addresses` a po vydání
+certifikátu `postfix.tls_cert` a `postfix.tls_key`. Ověření:
 
 ```bash
 sudo shpd-mail config-check
@@ -108,17 +121,68 @@ sockety v `/run/shipard-mail-router/`. Bind mount v `/etc/fstab`
 (viz [`fstab.example`](fstab.example)) a členství `postfix` ve skupině
 routeru zařídí `shpd-mail install`.
 
-`main.cf` zůstává ruční krok: merge bloku „shipard-mail-router“
-z [`postfix/main.cf.example`](postfix/main.cf.example) do
-`/etc/postfix/main.cf` — nenahrazuj celý soubor. Pak:
+Klíče `main.cf`, které router potřebuje, nastaví jeden příkaz
+(#208 D17):
 
 ```bash
-sudo systemctl restart postfix   # restart i kvůli nové skupině
+sudo shpd-mail postfix check     # klíč: teď → má být; exit 1, když se liší
+sudo shpd-mail postfix apply     # záloha, postconf -e, postfix check, reload
+sudo systemctl restart postfix   # jen po první instalaci — kvůli nové skupině
 ```
 
-`shpd-mail doctor` kontroluje `virtual_transport`,
-`smtpd_recipient_restrictions` (policy server) a `virtual_mailbox_domains`
-proti `hosts` z lookupu.
+Router spravuje tyto klíče a nic jiného:
+
+| Klíč | Hodnota | Odkud |
+|---|---|---|
+| `virtual_mailbox_domains` | `hosts` z lookupu, seřazené | `lookup.json`; prázdný lookup = chyba `apply` |
+| `virtual_transport` | `lmtp:unix:/var/run/shipard-mail-router/lmtp.sock` | `lmtp_socket` |
+| `smtpd_recipient_restrictions` | `permit_mynetworks, reject_unauth_destination, check_policy_service unix:…/policy.sock` | `policy_socket` |
+| `smtpd_end_of_data_restrictions` | `check_policy_service { unix:…/policy.sock, default_action=DUNNO }` | druhý dotaz policy, vždy `DUNNO` (D19) |
+| `smtpd_milters` | `inet:127.0.0.1:11332` | rspamd |
+| `non_smtpd_milters` | prázdné | lokální `sendmail` se neskenuje |
+| `milter_default_action` | `accept` | rspamd mimo provoz = pošta projde neskenovaná |
+| `milter_protocol` | `6` | |
+| `message_size_limit` | `26214400` | `postfix.message_size_limit` |
+| `smtpd_tls_cert_file`, `smtpd_tls_key_file` | cesty k certifikátu | `postfix.tls_cert`, `postfix.tls_key`; bez nich se TLS nespravuje |
+
+`apply` mění jen klíče s rozdílem. Před změnou uloží
+`/etc/postfix/main.cf.shpd-mail-<čas>`, a když potom neprojde
+`postfix check`, zálohu vrátí a skončí chybou. Ostatních klíčů se nedotkne
+a Postfix sám od sebe nikdy nereloaduje — ani `lookup-sync`, když
+z hostingu přijde nová doména (zaloguje `postfix_domains_out_of_sync`,
+pak je na řadě `postfix apply`). `shpd-mail doctor` volá týž výpočet jako
+`check`.
+
+## 4a. Antispam a antivir
+
+Před routerem běží **rspamd** jako milter Postfixu (#208 D15–D22), s
+lokálním Redisem, lokálním resolverem unbound a ClamAV. Balíky jsou
+z distribuce (Ubuntu 26.04: rspamd 3.8.1), ne z repozitáře rspamd.
+
+- Spam od skóre 15 a zprávu s virem Postfix odmítne už při SMTP (`554
+  5.7.1`), odesílající server dostane odmítnutí. Od skóre 6 projde
+  s hlavičkou `X-Spam: Yes`. Greylisting je vypnutý.
+- Každá zpráva, která projde, nese `X-Spamd-Result` a `X-Spamd-Bar`;
+  stejnojmenné hlavičky a `X-Spam`, které přišly zvenku, rspamd odstraní —
+  Shipard jim může věřit (#211).
+- Antivir skenuje přílohy. Když `clamd` neběží, zpráva projde a report
+  i `doctor` hlásí `clamd` jako neaktivní.
+
+Router vlastní jen soubory z [`rspamd/local.d/`](rspamd/local.d/); každý
+začíná komentářem „spravuje shpd-mail, přepíše upgrade“. `install`
+a `upgrade` je přepíší, `doctor` hlásí rozdíl. **Vlastní úpravy patří do
+`/etc/rspamd/override.d/`** (stejné jméno souboru), na ostatní soubory
+v `local.d/` router nesahá.
+
+Na malém stroji jde antivir vypnout v `config.yaml`:
+
+```yaml
+antispam:
+  antivirus: false
+```
+
+a pak `sudo shpd-mail install`: `antivirus.conf` dostane `enabled = false`,
+ClamAV se zastaví a vypne a report ani `doctor` ho nehlídají.
 
 ## 5. Spuštění
 
@@ -165,6 +229,20 @@ sudo shpd-mail stats
 sudo shpd-mail dlq
 ```
 
+`test-mail.sh` posílá z localhostu, tedy z `mynetworks` — Postfix se pak
+policy na RCPT neptá. Policy, antispam a hlavičky rspamd ověř zprávou
+z jiného stroje (`swaks -s <stroj> -t <adresa> …`); testovací vzory
+spamu a viru:
+
+```bash
+swaks -s <stroj> -t firma-xyz@shipard.email -f test@example.org \
+    --body 'XJS*C4JDBQADN1.NSBN3*2IDNEN*GTUBE-STANDARD-ANTI-UBE-TEST-EMAIL*C.34X'
+# → 554 5.7.1 Gtube pattern
+printf '%s\n' 'X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' >eicar.com
+swaks -s <stroj> -t firma-xyz@shipard.email -f test@example.org --attach @eicar.com
+# → 554 5.7.1 clamav: virus found: "Eicar-Signature"
+```
+
 ## 7. Upgrade
 
 ```bash
@@ -179,7 +257,9 @@ podmíněně: změna `deploy/packages.txt` → doinstalovat balíčky; změna
 `pip install --no-deps`; při změně kódu migrace `queue.db`
 a `journal.db` (`admin schema-migrate`, jen přidává sloupce a tabulky —
 běžící stará verze dál funguje); změna `deploy/systemd/` → unity a
-`daemon-reload` → restart `shipard-mail-router.target` jen při změně
+`daemon-reload`; změna `deploy/rspamd/local.d/` → zkopírovat soubory
+rspamd, při změně restart rspamd; změna `deploy/letsencrypt/` → deploy
+hook certbotu → restart `shipard-mail-router.target` jen při změně
 kódu nebo unit (a jen když běží) → zápis commitu do
 `/opt/shipard-mail-router/revision` → `status`. Commit jen do `docs/`
 služby nerestartuje. `--full` vynutí všechny kroky. `revision` zapíše
@@ -196,7 +276,15 @@ verze skriptu. Nové kroky (zápis `revision`, výpis timeru reportu ve
 upgrade` ještě jednou — skončí „Already up to date“ a `revision`
 zapíše. Do té doby `status` bere commit z gitu.
 
-`upgrade` nesahá na mounty ani na `/etc/shipard-mail-router/`. Nová
+**Upgrade na 0.4.0 (antispam):** `upgrade` doinstaluje balíky rspamd,
+Redis, unbound, ClamAV, certbot a dig, nasadí konfiguraci rspamd, zapne
+ClamAV a hook certbotu. Z verze před 0.3.1 po pullu pokračuje stará
+verze skriptu, která tyto kroky nezná — tam ještě `sudo shpd-mail
+install`. `main.cf` nemění — potom jednou `sudo shpd-mail postfix check`
+a `sudo shpd-mail postfix apply`. `doctor` pak hlásí stav všech částí.
+
+`upgrade` nesahá na mounty, `/etc/shipard-mail-router/` ani `main.cf`
+Postfixu (to dělá jen `postfix apply`). Nová
 volba configu se v šabloně objeví, ale do existujícího configu ji musí
 dopsat správce (`config-check` hlásí jen neznámé klíče, chybějící
 volitelné mají default).
