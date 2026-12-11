@@ -369,3 +369,19 @@ def test_schema_info(env, capsys):
     conn.close()
     assert run(env, "schema-info") == 1
     assert "too_new" in capsys.readouterr().out
+
+
+def test_trace_groups_rows_without_verdict_by_queue_id(env, capsys):
+    """Mail from mynetworks skips the policy server: no verdicts, still one
+    transaction per Postfix queue ID."""
+    q = Queue(env["queue"])
+    _enqueue(q, "firma-xyz@shipard.email", key="a", qid="5AECAA260")
+    _enqueue(q, "firma-xyz+faktury@shipard.email", key="b", qid="5AECAA260")
+    q.close()
+    [tx] = trace_json(env, capsys, "<msg-1@example.org>")
+    assert len(tx["deliveries"]) == 2
+    assert all(d["verdict"] is None for d in tx["deliveries"])
+    assert run(env, "trace", "<msg-1@example.org>") == 0
+    out = capsys.readouterr().out
+    assert "client ? (no policy verdict)" in out
+    assert "+00:00" not in out

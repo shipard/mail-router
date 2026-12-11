@@ -194,7 +194,8 @@ async def test_journal_failure_never_changes_verdict(tmp_path, lookup, caplog):
     assert answers[0] == b"action=OK\n"
     assert answers[1].startswith(b"action=REJECT")
     failed = [r for r in caplog.records if r.msg == "journal_write_failed"]
-    assert failed and failed[0].dropped == 2
+    # Once at start (nothing lost yet), then for the two verdicts.
+    assert [r.dropped for r in failed] == [0, 2]
 
 
 class _StuckJournal:
@@ -238,3 +239,16 @@ async def test_verdict_is_fast_with_stuck_disk(tmp_path: Path, lookup: LookupTab
         await server.stop()
     # 1 written before the hang + the 50 newest kept; the rest dropped, counted.
     assert stuck.written == 51
+
+
+@pytest.mark.asyncio
+async def test_journal_opened_at_start(tmp_path: Path):
+    db = tmp_path / "journal.db"
+    buffer = JournalBuffer(open_journal=lambda: Journal(db), interval=0.01)
+    stop = asyncio.Event()
+    task = asyncio.create_task(buffer.run(stop))
+    await asyncio.sleep(0.1)
+    assert db.exists()  # before any verdict: doctor sees it right after start
+    stop.set()
+    await task
+    buffer.close()

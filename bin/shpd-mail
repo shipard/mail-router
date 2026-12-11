@@ -678,7 +678,7 @@ doctor_schema() {
     done < <(json_get '"\n".join({
         "current": "OK %(n)s schema version %(version)s",
         "old": "WARN %(n)s schema version %(version)s, the code has %(known)s — migrated when the router starts",
-        "missing": "WARN %(path)s does not exist yet — created when the router starts",
+        "missing": "WARN %(path)s does not exist yet — created when the router (policy) starts",
         "too_new": "FAIL %(n)s schema version %(version)s is newer than the code (%(known)s) — the code was downgraded: sudo shpd-mail upgrade",
         "error": "FAIL %(path)s: %(error)s",
     }[i["state"]] % dict(i, n=k + ".db") for k, i in d.items())' <<<"$schema_json" 2>/dev/null \

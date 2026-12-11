@@ -151,7 +151,8 @@ na čistém kontejneru Ubuntu 26.04 LTS, nikdy na stroji s reálnou poštou.
 
 1. ~~`tasks/standard-compliance.md` — soulad se standardem a CLI `shpd-mail`~~
    (hotovo; zbývá převod testovací instance podle `deploy/README.md` §8)
-2. `tasks/receipt-journal.md` — deník příjmu, `trace`, verby fronty (D3)
+2. ~~`tasks/receipt-journal.md` — deník příjmu, `trace`, verby fronty (D3)~~
+   (hotovo)
 3. telemetrie do hostingu (D4)
 4. nasazení s doménou `shpd.cz` a antispam (D7)
 5. doručení do starého Shipardu (D6)

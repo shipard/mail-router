@@ -170,7 +170,17 @@ class JournalBuffer:
         return len(self._pending)
 
     async def run(self, stop: asyncio.Event) -> None:
-        """Flush loop; returns after a final flush once ``stop`` is set."""
+        """Flush loop; returns after a final flush once ``stop`` is set.
+
+        Opens (creates, migrates) ``journal.db`` right away, in the thread,
+        so that ``doctor`` sees it after a start and a broken journal shows
+        in the log before the first verdict."""
+        try:
+            await asyncio.to_thread(self._write, [])
+        except Exception as exc:  # noqa: BLE001
+            log.error("journal_write_failed",
+                      extra={"dropped": 0, "err": f"{type(exc).__name__}: {exc}"})
+            self._reset()
         while not stop.is_set():
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._wakeup.wait(), timeout=self.interval)
@@ -198,10 +208,12 @@ class JournalBuffer:
             self.stats.written += len(batch)
 
     def _write(self, batch: Iterable[VerdictRecord]) -> None:
+        records = list(batch)
         with self._write_lock:
             if self._journal is None:
                 self._journal = self.open_journal()
-            self._journal.write(list(batch))
+            if records:
+                self._journal.write(records)
 
     def _reset(self, timeout: float = -1) -> None:
         """Reopen on the next write (the file may have been replaced).

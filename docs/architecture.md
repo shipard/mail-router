@@ -169,9 +169,19 @@ Kde ID chybí (zpráva bez Postfixové hlavičky, verdikty z doby před
 upgradem), `trace` páruje podle odesílatele, příjemce a času (±2 min)
 a výsledek označí jako odhad.
 
-> **Neověřeno na živém Postfixu.** Popis vychází ze `SMTPD_POLICY_README`
-> a formátu hlavičky `Received:`; ověření na Postfixu 3.10 (Ubuntu 26.04
-> LTS) čeká na kontejner — `tasks/receipt-journal.md` → Výsledek.
+Ověřeno na Postfixu 3.10.6 (Ubuntu 26.04 LTS, 2026-12-11): zpráva pro
+tři příjemce → tři verdikty se stejným `instance`, `queue_id` prázdné
+u prvního, `4F6A6A265` u dalších dvou; obě zprávy ve frontě mají
+`postfix_queue_id` `4F6A6A265` z hlavičky
+`Received: … by <host> (Postfix) with ESMTP id 4F6A6A265`.
+
+**Pošta z `mynetworks` se policy neptá:** `smtpd_recipient_restrictions`
+začíná `permit_mynetworks`, takže zpráva z localhostu (`swaks` na
+stroji, lokální skripty) nemá v deníku žádný verdikt — neznámého
+příjemce pak odmítne až receiver v LMTP (`550 5.1.1`, Postfix pošle
+bounce). `trace` takovou zprávu ukáže z fronty, seskupenou podle queue
+ID, s „no policy verdict“. Testovat policy je proto nutné z adresy mimo
+`mynetworks`.
 
 ### Uchování (U8)
 

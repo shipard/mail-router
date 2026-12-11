@@ -412,7 +412,7 @@ def cmd_queue_list(args: argparse.Namespace) -> int:
         print("no queue items match")
         return 0
     print(f"{'ID':>6}  {'RECEIVED (UTC)':<19}  {'STATE':<11}  {'DATA SOURCE':<24}  "
-          f"{'TRIES':>5}  SENDER → RECIPIENT")
+          f"{'RETRY':>5}  SENDER → RECIPIENT")
     for i in items:
         note = i.dead_letter_reason if i.state == "dead_letter" else i.last_error
         line = (f"{i.id:>6}  {_fmt_ts(i.received_at)}  {i.state:<11}  {_ds(i):<24}  "
@@ -499,7 +499,7 @@ def _targets(queue: Queue, args: argparse.Namespace, verb: str) -> list[int] | N
         raise SystemExit(1)
     if item.state != "dead_letter":
         print(f"queue item #{item.id} is {item.state}, not dead_letter — "
-              f"only dead letters can be {verb}ed", file=sys.stderr)
+              f"queue {verb} works on dead letters only", file=sys.stderr)
         raise SystemExit(1)
     return [item.id]
 

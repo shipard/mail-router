@@ -290,17 +290,26 @@ def trace(
 
     # Queue rows the matched verdicts did not explain: link by queue ID if the
     # verdict exists outside the window, else estimate, else stand alone.
+    # Rows of one Postfix queue ID form one transaction even without verdicts
+    # (mail from mynetworks never asks the policy server).
+    by_qid: dict[str, Transaction] = {}
     for row in sorted(rows.values(), key=lambda r: r["id"]):
         if row["id"] in used_rows:
             continue
         verdict, link = _find_verdict(journal_conn, row)
-        tx = Transaction(
-            time=verdict["ts"] if verdict else row["received_at"],
-            sender=row["sender_email"],
-            client_address=verdict["client_address"] if verdict else None,
-            client_name=verdict["client_name"] if verdict else None,
-            postfix_queue_id=row["postfix_queue_id"],
-        )
+        qid = row["postfix_queue_id"]
+        tx = by_qid.get(qid) if qid else None
+        if tx is None:
+            tx = Transaction(
+                time=verdict["ts"] if verdict else _plain(row["received_at"]),
+                sender=row["sender_email"],
+                client_address=verdict["client_address"] if verdict else None,
+                client_name=verdict["client_name"] if verdict else None,
+                postfix_queue_id=qid,
+            )
+            transactions.append(tx)
+            if qid:
+                by_qid[qid] = tx
         tx.deliveries.append(Delivery(
             recipient=row["recipient_email"],
             verdict=_verdict_dict(verdict) if verdict else None,
@@ -308,7 +317,6 @@ def trace(
             link=link,
         ))
         used_rows.add(row["id"])
-        transactions.append(tx)
 
     transactions.sort(key=lambda t: t.time, reverse=True)
     return transactions[:limit]
@@ -389,14 +397,19 @@ def _hm(ts: str | None) -> str:
     return ts[11:19] if ts else "-"
 
 
+def _plain(ts: str | None) -> str:
+    """``YYYY-MM-DD HH:MM:SS``: queue rows carry ``+00:00``, verdicts do not."""
+    return ts[:19] if ts else "-"
+
+
 def format_text(transactions: list[Transaction]) -> list[str]:
     lines: list[str] = []
     for tx in transactions:
-        client = tx.client_address or "?"
+        client = tx.client_address or "? (no policy verdict)"
         if tx.client_name and tx.client_name != "unknown":
             client += f" ({tx.client_name})"
         qid = f"  [Postfix {tx.postfix_queue_id}]" if tx.postfix_queue_id else ""
-        lines.append(f"{tx.time}  from {tx.sender or '<>'}  client {client}{qid}")
+        lines.append(f"{_plain(tx.time)}  from {tx.sender or '<>'}  client {client}{qid}")
         for d in tx.deliveries:
             lines.extend(_format_delivery(d))
         lines.append("")
@@ -425,11 +438,12 @@ def _format_delivery(d: Delivery) -> list[str]:
         return out
     state = q["state"]
     if state == "delivered":
-        state += f" {q['delivered_at']} → id in data source: {q['delivered_message_id'] or '-'}"
+        state += (f" {_plain(q['delivered_at'])} → id in data source: "
+                  f"{q['delivered_message_id'] or '-'}")
     elif state == "dead_letter":
         state += f": {q['dead_letter_reason'] or '-'}"
     elif state == "pending" and q["next_attempt_at"]:
-        state += f", next attempt {q['next_attempt_at']}"
+        state += f", next attempt {_plain(q['next_attempt_at'])}"
     out.append(f"      queue #{q['id']} {state}")
     for a in q["attempts"]:
         status = f"HTTP {a['status_code']}" if a["status_code"] else "no response"

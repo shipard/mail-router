@@ -1,6 +1,6 @@
 # Deník příjmu, `trace` a verby fronty (#208 etapa 2)
 
-**Stav:** částečně — kód, testy a dokumentace hotové; chybí ověření U13 a scénářů na čistém kontejneru Ubuntu 26.04
+**Stav:** hotovo — etapa 2 z #208 D8, ověřeno na Ubuntu 26.04 s Postfixem 3.10
 
 > PRD pro jednu Claude Code session. Design issue
 > [#208](https://github.com/shipard/shipard/issues/208) v hlavním repu,
@@ -167,37 +167,59 @@ doručení do starého systému (D6), webové UI (D5), změna kontraktu
       `prune` (obsah vs. metadata, dead letter zůstává), `trace` (adresa,
       Message-ID, zdroj dat, odhad bez queue ID), `queue retry` / `drop`
       jen nad dead letter.
-- [ ] Na čistém kontejneru **Ubuntu 26.04 LTS** s Postfixem a zdrojem dat
+- [x] Na čistém kontejneru **Ubuntu 26.04 LTS** s Postfixem a zdrojem dat
       s třídou `free`: zpráva na existující adresu → `trace` ukáže verdikt,
       doručení a id ve zdroji dat; zpráva na neexistující zdroj dat →
       `trace` ukáže odmítnutí s důvodem; zpráva pro cizí doménu → najde ji
       jen `trace --postfix`; vynucený dead letter (špatný token) →
       `queue retry` po opravě doručí.
-- [ ] Upgrade existující instalace s daty ve frontě (schéma verze 1)
+- [x] Upgrade existující instalace s daty ve frontě (schéma verze 1)
       přes `shpd-mail upgrade` proběhne bez ztráty zpráv; `doctor` ukáže
       verzi schématu.
-- [ ] U13 ověřené a popsané v `docs/architecture.md`.
+- [x] U13 ověřené a popsané v `docs/architecture.md`.
 - [x] Commity česky s prefixem typu a oblasti a `#208`. **Push jen na pokyn.**
-- [ ] Hlavička `**Stav:**` tohoto tasku a `python3 scripts/tasks-index.py`
+- [x] Hlavička `**Stav:**` tohoto tasku a `python3 scripts/tasks-index.py`
       ve stejném commitu jako poslední kód.
 
-## Průběh (2026-12-11)
+## Výsledek (2026-12-11)
 
-Hotovo v commitech `feat(queue)`, `feat(policy)`, `feat(cli)` a `docs`
-s `#208`; 159 testů, `ruff` a `shellcheck` čisté. Policy proces, zápis do
-`journal.db`, `trace` a auditní `queue_retried` ověřené na skutečných
-procesech lokálně (bez Postfixu).
+Testy 161, `ruff` a `shellcheck` čisté. Ověřeno na testovacím kontejneru
+Ubuntu 26.04 (Postfix 3.10.6) se zdrojem dat vývojového serveru, na
+kterém běžela instalace z etapy 1 (`b594129`):
 
-**Neověřeno:** kontejner Ubuntu 26.04 nebyl na vývojovém stroji
-k dispozici (rootless podman bez user namespaces). Zbývá:
+- **Upgrade se schématem 1:** 5 zpráv ve frontě (doručené i dead letter)
+  a jedna `pending` (worker zastavený) → `shpd-mail upgrade` → všech
+  6 řádků zachovaných, `queue.db` ve verzi 2, čekající zpráva se po
+  restartu doručila a má v historii pokus. `doctor` ukazuje verzi
+  schématu obou databází.
+- **U13:** viz `docs/architecture.md` → Propojení verdiktu a zprávy —
+  hypotéza sedí (prázdný `queue_id` u prvního RCPT, společné `instance`,
+  queue ID v hlavičce `Received:`).
+- **Scénáře:** zpráva na existující adresu → `trace` ukáže verdikt,
+  doručení a id ve zdroji dat; neexistující zdroj dat → `REJECT
+  unknown_data_source`; cizí doména → jen `trace --postfix` (`Relay access
+  denied`); špatný token → dead letter `HTTP 401` → oprava →
+  `queue retry` doručí, historie má oba pokusy. `trace` funguje i podle
+  queue ID, IP, Message-ID a zdroje dat. `retry` / `drop` odmítnou
+  nedead-letter, hromadně jen s `--yes`, `drop` bez terminálu bez `--yes`
+  nic nezmění; `queue_retried` / `queue_dropped` v
+  `journalctl -t shipard-mail-router-admin`. Prune timer vymazal obsah
+  řádku ze schématu 1 a metadata nechal (`queue show --eml` → exit 1).
 
-- U13 na Postfixu 3.10: prázdný `queue_id` u prvního RCPT, stejné
-  `instance` v transakci, formát `Received: … (Postfix) … id <QID>`
-  v `.eml`, který dostane receiver. Popis v `docs/architecture.md` je
-  zatím označený jako neověřený.
-- Scénáře z druhého bodu „Hotovo když“ a upgrade ze schématu verze 1
-  přes `shpd-mail upgrade` (bash části `trace --postfix`, `doctor`
-  a krok `schema-migrate` v `upgrade` jsou otestované jen shellcheckem).
+**Nalezeno a opraveno při ověření:**
+
+- Postfix na Ubuntu 26.04 je `postfix.service`, ne `postfix@-.service` —
+  `trace --postfix` i dřívější `logs --postfix` by nenašly nic; teď glob
+  `postfix*`.
+- Pošta z `mynetworks` se policy neptá (žádný verdikt) — `trace` takové
+  řádky seskupí podle queue ID; popsané v architektuře a runbooku.
+- Policy otevírá `journal.db` hned při startu (dřív až s prvním
+  verdiktem), aby ho `doctor` po upgradu viděl.
+
+**Nalezeno, mimo rozsah:** `systemctl stop shipard-mail-router-worker`
+zastaví celý router včetně příjmu — target má na službu `Requires=`
+a policy s receiverem jsou `PartOf=` targetu. Oprava (`Wants=`) patří do
+samostatného commitu.
 
 Rozhodnutí oproti zadání:
 
@@ -207,7 +229,8 @@ Rozhodnutí oproti zadání:
   řádek v `attempts`; důvod je v `dead_letter_reason`.
 - Event úklidu zůstává `queue_pruned` (stabilní název), přibyly počty.
 - `doctor` nemigruje (`schema-info` čte jen pro čtení); `upgrade` migruje
-  explicitně před restartem.
+  explicitně před restartem (první upgrade na tuto verzi běží ještě ze
+  starého skriptu, migraci tehdy udělají procesy při startu).
 - `queue_retried` / `queue_dropped` zapisuje CLI do journalu pod
   `shipard-mail-router-admin` — `shpd-mail logs` je neukazuje.
 - Pokusy se mažou jen s řádkem fronty; dead letter si historii drží.

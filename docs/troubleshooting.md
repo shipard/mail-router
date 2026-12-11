@@ -375,7 +375,7 @@ body-prefix)`.
 2. Ověř, že shpd endpoint odpovídá: `curl -I <api_url>/api/v1/_mail/incoming`.
 3. Zkontroluj, jestli worker neběží v retry loopu:
    ```bash
-   sudo shpd-mail queue list --state pending      # sloupec TRIES a poslední chyba
+   sudo shpd-mail queue list --state pending      # sloupec RETRY a poslední chyba
    sudo shpd-mail queue show <id>                 # historie pokusů jedné zprávy
    ```
 4. Pokud je `attempt_count > 0` pro všechny → problém na shpd straně.

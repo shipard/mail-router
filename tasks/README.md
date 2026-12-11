@@ -16,15 +16,13 @@ navazují.
 
 ## Stav
 
-Celkem 3 tasků: **částečně** 1 · **hotovo** 2.
+Celkem 3 tasků: **hotovo** 3.
 
 Zdroj pravdy je řádek `**Stav:**` v hlavičce každého tasku; tato
 tabulka je generovaná (`scripts/tasks-index.py`). Hotové tasky se
 nevypisují — níže je jen to, co není dokončené.
 
-| Task | Stav | Poznámka |
-|------|------|----------|
-| `receipt-journal.md` | částečně | kód, testy a dokumentace hotové; chybí ověření U13 a scénářů na čistém kontejneru Ubuntu 26.04 |
+Všechny tasky jsou hotové.
 
 <!-- STAV:END -->
 
