@@ -1,42 +1,51 @@
 # Operations runbook
 
 Praktický průvodce pro administrátora. Předpokládá, že router běží podle
-`deploy/README.md`.
+`deploy/README.md`. Všechno jde přes `sudo shpd-mail <verb>` — CLI se
+pod uživatele služby přepíná samo; přehled verbů `shpd-mail --help`.
 
 ## Co udělat každé ráno (health check)
 
-Jeden liner na ověření, že všechny tři services běží a queue je v pořádku:
-
 ```bash
-systemctl is-active shipard-mail-router-policy \
-                    shipard-mail-router-receiver \
-                    shipard-mail-router-worker && \
-sudo -u shipard-mail-router \
-    /opt/shipard-mail-router/venv/bin/shipard-mail-router-admin stats
+sudo shpd-mail status     # verze, git hash, unity, fronta, lookup
+sudo shpd-mail doctor     # celé prostředí: OK / WARN / FAIL, exit 1 jen při FAIL
 ```
 
-Očekávaný výstup:
+`status` vypíše mimo jiné:
 
 ```
-active
-active
-active
-{
-  "pending": 0,       # nebo malé číslo, roste/klesá
-  "in_flight": 0,     # téměř vždy 0, jen milisekundy při zpracování
-  "delivered": 12453, # kumulativní, roste
-  "dead_letter": 0    # ideálně 0; > 0 = vyžaduje pozornost
-}
+Queue:
+  pending 0, in_flight 0 (stale > 1 min: 0), delivered 12453, dead_letter 0
+  oldest pending: -
 ```
+
+- `pending` — malé číslo, roste a klesá; `oldest pending` v minutách
+  znamená, že worker nestíhá nebo shpd neodpovídá.
+- `in_flight` — téměř vždy 0; `stale > 1 min` > 0 = zablokovaný worker
+  (viz níže). Fronta nemá čas převzetí, počítá se od chvíle, kdy byla
+  zpráva na řadě — je to horní odhad.
+- `dead_letter` — ideálně 0; > 0 vyžaduje pozornost.
 
 Když `dead_letter > 0`, přečti si, co v DLQ uvízlo:
 
 ```bash
-sudo -u shipard-mail-router \
-    /opt/shipard-mail-router/venv/bin/shipard-mail-router-admin list-dlq
+sudo shpd-mail dlq
 ```
 
+`doctor` vrací 1 jen při skutečném problému, varování exit kód neshodí —
+hodí se do monitoringu.
+
 Reálné scénáře a řešení jsou níže v sekci [Dead-letter replay](#dead-letter-replay).
+
+## Upgrade
+
+```bash
+sudo shpd-mail upgrade --dry-run   # příchozí commity a plán, nic nemění
+sudo shpd-mail upgrade             # pull a jen ty kroky, které diff potřebuje
+```
+
+Restartuje jen při změně kódu, závislostí nebo unit; mountů nesahá.
+Podrobně `deploy/README.md` → Upgrade.
 
 ## Systemd management
 
@@ -67,15 +76,14 @@ za pár minut, není to problém, jen to generuje warning v mail logu.
 ## Inspekce queue
 
 ```bash
-# Počty v jednotlivých stavech:
-sudo -u shipard-mail-router /opt/shipard-mail-router/venv/bin/shipard-mail-router-admin stats
-
-# Posledních 50 dead-letter položek:
-sudo -u shipard-mail-router /opt/shipard-mail-router/venv/bin/shipard-mail-router-admin list-dlq
-
-# Smazat delivered starší než 7 dní (cron 1×/den doporučen):
-sudo -u shipard-mail-router /opt/shipard-mail-router/venv/bin/shipard-mail-router-admin prune-delivered --days 7
+sudo shpd-mail stats              # počty, nejstarší čekající, zaseknuté in_flight
+sudo shpd-mail stats --json       # totéž strojově
+sudo shpd-mail dlq --limit 50     # posledních 50 dead-letter položek
 ```
+
+Doručené zprávy starší než `queue.prune_delivered_days` (výchozí 7) maže
+jednou denně `shipard-mail-router-prune.timer`. Stav timeru ukáže
+`shpd-mail status`, výsledek běhu `shpd-mail logs` (event `queue_pruned`).
 
 Přímo SQLite pro ad-hoc dotazy:
 
@@ -85,7 +93,7 @@ sudo -u shipard-mail-router sqlite3 /var/lib/shipard-mail-router/queue.db
 sqlite> SELECT state, COUNT(*) FROM queue GROUP BY state;
 sqlite> SELECT id, ds_id, recipient_email, dead_letter_reason
         FROM queue WHERE state='dead_letter' ORDER BY id DESC LIMIT 20;
-sqlite> SELECT id, ds_id, recipient_email, subject, attempt_count, last_error
+sqlite> SELECT id, ds_id, recipient_email, attempt_count, last_error
         FROM queue WHERE state='pending' AND attempt_count > 0;
 ```
 
@@ -95,11 +103,13 @@ sqlite> SELECT id, ds_id, recipient_email, subject, attempt_count, last_error
 |---------------|----------------------------------------------------------------------------|
 | `pending`     | Čeká na workera. Přirozeně se pohybuje `pending → in_flight → delivered`. |
 | `in_flight`   | Worker právě volá shpd API. Obvykle jen desítky ms. Dlouhodobě > 1 min = zablokovaný worker (viz níže). |
-| `delivered`   | Úspěšně zpracované shpd. Drží se 7 dní kvůli debugu, pak prune.            |
+| `delivered`   | Úspěšně zpracované shpd. Drží se `queue.prune_delivered_days` (7 dní) kvůli debugu, pak denní prune. |
 | `dead_letter` | 4 neúspěchy, nebo permanentní 4xx. Vyžaduje manuální zásah.                |
 
-**`in_flight` zasekne-li se:** nejčastěji kvůli restartu workera uprostřed HTTP
-requestu. Ruční reset:
+**`in_flight` zasekne-li se** (`stale > 1 min` ve `stats`): nejčastěji kvůli
+restartu workera uprostřed HTTP requestu. Worker při startu `in_flight` vrací
+do `pending` sám, takže první krok je `sudo systemctl restart
+shipard-mail-router-worker`. Ruční reset (verb přijde v etapě 2, #208 D3):
 
 ```sql
 UPDATE queue SET state='pending'
@@ -110,17 +120,22 @@ WHERE state='in_flight' AND id IN (SELECT id FROM queue WHERE state='in_flight')
 
 DLQ nemá automatickou retry logiku (záměrně — 4xx bývají permanentní). Když je v
 DLQ mail, který tam neměl být (třeba 500 kvůli dočasné shpd chybě, kterou jsi
-mezitím opravil), vrať ho do fronty takto:
+mezitím opravil), vrať ho do fronty takto.
+
+> Replay zatím nemá verb — ruční SQL níže zůstává, dokud nepřijde
+> `shpd-mail queue retry` (etapa 2, #208 D3).
 
 ```bash
 # 1. Zjisti id a důvod
-sudo -u shipard-mail-router \
-    /opt/shipard-mail-router/venv/bin/shipard-mail-router-admin list-dlq
+sudo shpd-mail dlq
+
+# 2.–3. SQL nad frontou (jako uživatel služby):
+sudo -u shipard-mail-router sqlite3 /var/lib/shipard-mail-router/queue.db
 ```
 
 ```sql
 -- 2. Ověř, že je to ta správná položka
-SELECT id, ds_id, recipient_email, subject, dead_letter_reason, attempt_count
+SELECT id, ds_id, recipient_email, dead_letter_reason, attempt_count
 FROM queue WHERE id=123;
 
 -- 3. Vrať do fronty
@@ -160,7 +175,9 @@ timer. Ruční edit `lookup.json` by další sync přepsal.
    `shpd_ak_...` token. Starý **zůstane platný**, dokud ho nerevokneš.
 2. Edituj `/etc/shipard-mail-router/lookup.json` — nahraď `api_token`.
 3. Změna se načte při dalším requestu (mtime watch). Netřeba restart routeru.
-4. Ověř: `journalctl -u shipard-mail-router-worker -f` + pošli testovací mail.
+4. Ověř: `sudo shpd-mail lookup show firma-xyz@shipard.email` (token jen
+   prefixem — musí sedět s novým), pak `sudo shpd-mail logs -f` + pošli
+   testovací mail.
    Úspěšné doručení = nový token funguje.
 5. **Až teď** revokni starý token na shpd straně.
 
@@ -181,7 +198,13 @@ Lookup tabulka podporuje více klíčů pro jeden DS. Při přidání:
 Oba klíče směřují na stejný DS — router nerozlišuje. Pro přejmenování stačí
 přidat nový klíč a nechat starý ještě chvíli aktivní, po přechodu odstranit.
 
-Změny se načtou automaticky (mtime watch), bez restartu.
+Změny se načtou automaticky (mtime watch), bez restartu. Kontrola obsahu
+a směrování:
+
+```bash
+sudo shpd-mail config-check
+sudo shpd-mail lookup show firma-xyz@shipard.email
+```
 
 **Router napojený na hosting (lookup-sync):** nové DS přibývají samy —
 hosting servíruje všechny aktivní DS s mail tokenem (ds_id i web-id
@@ -225,8 +248,11 @@ systemctl enable --now shipard-mail-router-worker-2
 Ověř, že oba zpracovávají:
 
 ```bash
-journalctl -u 'shipard-mail-router-worker*' -f
+sudo shpd-mail logs -f
 ```
+
+Takový unit není v `deploy/systemd/`, `doctor` ho nekontroluje a `upgrade`
+ho nerestartuje přes target, pokud nemá `PartOf=shipard-mail-router.target`.
 
 Doporučená hranice pro uvažování o druhém workeru: trvalý `pending > 50`.
 
@@ -258,12 +284,15 @@ hlavního souboru. Backup pomocí `.backup` je konzistentní, plain `cp` není.
 
 ## Logy
 
-Všechny tři services logují do journaldu jako JSON:
+Všechny služby logují do journaldu jako JSON, jeden záznam na řádek:
 
 ```bash
-journalctl -u shipard-mail-router-receiver -f
-journalctl -u shipard-mail-router-worker -f --since "1 hour ago"
-journalctl -u shipard-mail-router-policy -n 100
+sudo shpd-mail logs -f              # všechny unity shipard-mail-router*
+sudo shpd-mail logs -n 500          # posledních 500 řádků
+sudo shpd-mail logs -f --postfix    # + Postfix (postfix@-.service)
+
+# jedna služba nebo časové okno — přímo journalctl:
+journalctl -u shipard-mail-router-worker --since "1 hour ago"
 ```
 
 Klíčové eventy (hledej `msg=...`):
@@ -278,11 +307,13 @@ Klíčové eventy (hledej `msg=...`):
 | `dead_letter`      | Překročen max_attempts nebo 4xx.                            |
 | `policy_verdict`   | Verdikt pro každý RCPT (DEBUG level).                       |
 | `lookup_loaded`    | Lookup reload po změně `lookup.json`.                       |
+| `lookup_invalid`   | `lookup.json` neprošel validací — reload odmítnut, policy odpovídá DEFER (Postfix zkusí znovu); `shpd-mail config-check` ukáže proč. |
 | `alert_sent`       | Alert mail odeslán adminovi.                                |
 | `lookup_sync_unchanged` | lookup-sync: hosting vrátil 304, soubor beze změny.    |
 | `lookup_sync_updated`   | lookup-sync: nový obsah atomicky zapsán.               |
 | `lookup_sync_failed`    | lookup-sync: síť/HTTP/validace selhala — jede se na stale lookup. |
 | `lookup_sync_empty_data_sources` | lookup-sync: hosting poslal prázdný seznam DS (zapsáno, ale podezřelé). |
+| `queue_pruned`     | Denní úklid smazal `deleted` doručených zpráv starších než `days`. |
 
 **Zdravý log při provozu** vypadá jako: `lookup_loaded` (při startu), pak stream
 `policy_verdict`, `mail_enqueued`, `processing`, `delivered`. Nic varovného.
@@ -306,15 +337,16 @@ Před tím, než pustíš na router externí maily, projdi tyto scénáře:
 - [ ] **Mail bez Message-ID** — pošli raw přes netcat bez Message-ID, zkontroluj,
       že projde (idempotency se jen neaplikuje).
 - [ ] **Policy reject** — mail na neznámé DS → `550` během SMTP, neenqueue.
-- [ ] **Prune** — ručně posuň `delivered_at` o 10 dní zpátky, spusť prune,
-      ověř cleanup.
+- [ ] **Prune** — ručně posuň `delivered_at` o 10 dní zpátky, spusť
+      `sudo systemctl start shipard-mail-router-prune.service`, ověř cleanup
+      (`queue_pruned` v `shpd-mail logs`).
 
 ## Deinstalace (pro potřeby čisté re-instalace)
 
 ```bash
-# 1. Zastavit a disable services
-systemctl stop    shipard-mail-router.target
-systemctl disable shipard-mail-router.target
+# 1. Zastavit a disable services a timery
+systemctl disable --now shipard-mail-router.target \
+    shipard-mail-router-lookup-sync.timer shipard-mail-router-prune.timer
 
 # 2. Postfix back to default (otevři main.cf, odstraň blok shipard-mail-router)
 systemctl reload postfix
@@ -331,11 +363,14 @@ rm -rf /opt/shipard-mail-router
 rm -rf /etc/shipard-mail-router
 rm -rf /var/lib/shipard-mail-router
 rm -f  /etc/systemd/system/shipard-mail-router-*.service
+rm -f  /etc/systemd/system/shipard-mail-router-*.timer
 rm -f  /etc/systemd/system/shipard-mail-router.target
+rm -f  /usr/bin/shpd-mail
 systemctl daemon-reload
 
 # 6. Uživatel (opce)
 userdel shipard-mail-router
 ```
 
-Po tomhle jde `./install.sh` pustit znovu na zelené louce.
+Po tomhle jde bootstrap z `README.md` (`git clone` + `shpd-mail install`)
+pustit znovu na zelené louce.

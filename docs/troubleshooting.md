@@ -3,6 +3,11 @@
 Praktický seznam problémů, na které se narazilo — seřazeno podle frekvence
 (nejčastější nahoře).
 
+**Začni vždy** `sudo shpd-mail doctor` — zkontroluje uživatele a práva,
+balíčky, venv, config a lookup, unity, bind mount, skupinu `postfix`,
+`main.cf`, sockety a dosažitelnost hostingu a u každé chyby řekne, co
+dál. Logy: `sudo shpd-mail logs -f` (`--postfix` přidá Postfix).
+
 ## `No such file or directory` u LMTP socketu (Postfix chroot)
 
 **Symptom:** Mail log Postfixu ukazuje:
@@ -19,22 +24,21 @@ perspektivy cesta `/run/shipard-mail-router/lmtp.sock` neexistuje, protože
 chroot ji mapuje na `/var/spool/postfix/run/shipard-mail-router/lmtp.sock`,
 která není.
 
-**Fix:** bind mount router runtime dir do chrootu. `install.sh` to dělá
-automaticky. Manuálně:
+**Fix:** bind mount router runtime dir do chrootu. Záznam ve `fstab`
+a adresář v chrootu zařídí `sudo shpd-mail install`; připojit jen tuhle
+jednu cestu (nikdy `mount -a`, viz stohované mounty níže):
 
 ```bash
-echo "/run/shipard-mail-router  /var/spool/postfix/var/run/shipard-mail-router  none  bind  0 0" \
-    >> /etc/fstab
-mkdir -p /var/spool/postfix/var/run/shipard-mail-router
-mount -a
+mountpoint -q /var/spool/postfix/var/run/shipard-mail-router \
+    || sudo mount /var/spool/postfix/var/run/shipard-mail-router
 
 # Ověř:
 ls /var/spool/postfix/var/run/shipard-mail-router/
 # expect: lmtp.sock  policy.sock
 ```
 
-Pokud `mount -a` selže s "source does not exist", router ještě neběží —
-nejdřív `systemctl start shipard-mail-router.target`, pak `mount -a`.
+Pokud `mount` selže s "source does not exist", router ještě neběží —
+nejdřív `systemctl start shipard-mail-router.target`, pak `mount`.
 
 ## Services selhávají s `Read-only file system`
 
@@ -50,7 +54,7 @@ Při sandbox aplikaci se resolve cesta liší — whitelist neplatí.
 
 **Fix:** v systemd units používat kanonickou cestu `/run/shipard-mail-router`
 místo `/var/run/...`. V repu aktuální verze toto používá; pokud máš starou
-verzi, uprav ručně nebo re-run `install.sh`.
+verzi, `sudo shpd-mail upgrade --full` unity přepíše z repa.
 
 ```ini
 # Správně:
@@ -81,7 +85,7 @@ Pokud teď najede, máš jistotu, že problém je v sandboxu. V LXC container je
 **Pravděpodobná příčina:** rozbité stohování mountů za běhu — bind
 mount pro Postfix chroot (`/etc/fstab`) + `RuntimeDirectory` +
 sandbox namespace služeb. Typicky po opakovaném `mount -a`,
-`install.sh`, nebo aktualizaci za běhu služeb: na `/run/…` vznikne
+starém `install.sh`, nebo aktualizaci za běhu služeb: na `/run/…` vznikne
 stožený/duplicitní mount, který whitelist `ReadWritePaths` při stavbě
 namespace už nepokrývá. (Mechanismus nebyl forenzně potvrzen — stroj
 byl rebootnut dřív.)
@@ -100,14 +104,14 @@ findmnt -R /var/spool/postfix/var/run/shipard-mail-router
 `systemctl restart shipard-mail-router.target`. Když nic — reboot je
 známý fungující fix.
 
-**Prevence:** nespouštět `mount -a` / `install.sh` přes běžící služby;
-při aktualizaci: stop target → aktualizace → start target.
+**Prevence:** nespouštět `mount -a` přes běžící služby. `shpd-mail install`
+připojuje jen jednu cestu a jen když připojená není (`mountpoint -q`),
+`shpd-mail upgrade` mountů nesahá vůbec.
 
 ## Bind mount nevzniká po instalaci
 
-**Symptom:** Po `install.sh` instalaci neexistuje
-`/var/spool/postfix/var/run/shipard-mail-router/`, a/nebo `mount -a` hlásí, že
-zdroj neexistuje.
+**Symptom:** Po `shpd-mail install` není bind mount aktivní (`doctor`:
+„bind mount … is not active“), a/nebo `mount` hlásí, že zdroj neexistuje.
 
 **Příčina:** Router ještě nebyl spuštěn, `RuntimeDirectory=` v systemd unit
 adresář `/run/shipard-mail-router/` ještě nevytvořila.
@@ -115,11 +119,11 @@ adresář `/run/shipard-mail-router/` ještě nevytvořila.
 **Fix:**
 
 ```bash
-systemctl start shipard-mail-router.target
+sudo systemctl start shipard-mail-router.target
 ls /run/shipard-mail-router/    # musí existovat
-mount -a
+sudo mount /var/spool/postfix/var/run/shipard-mail-router
 ls /var/spool/postfix/var/run/shipard-mail-router/    # musí obsahovat sockety
-systemctl restart postfix
+sudo systemctl restart postfix
 ```
 
 Pořadí: router → mount → postfix.
@@ -128,12 +132,8 @@ Pořadí: router → mount → postfix.
 
 **Symptom:** Postfix log: `warning: connect to private/policy: Permission denied`.
 
-**Fix:**
-
-```bash
-usermod -aG shipard-mail-router postfix
-systemctl restart postfix
-```
+**Fix:** `sudo shpd-mail install` (přidá `postfix` do skupiny, idempotentně),
+pak `sudo systemctl restart postfix`.
 
 Sockety jsou vytvářené s módem 0660 a skupinou `shipard-mail-router`. Postfix
 musí být v té skupině. Členství se aplikuje až při **restartu** postfixu (ne
@@ -161,11 +161,12 @@ jako relay.
 
 1. `lookup.json` není čitelný procesem `shipard-mail-router`. Zkontroluj
    `ls -la /etc/shipard-mail-router/lookup.json` a vlastnictví.
-2. JSON je syntakticky chybný. Otestuj:
+2. JSON je syntakticky chybný nebo neprošel validací (chybí `hosts`,
+   `data_sources`, `api_url`, `api_token`) — v logu `lookup_invalid`.
+   Přesný důvod:
    ```bash
-   python3 -c "import json; json.load(open('/etc/shipard-mail-router/lookup.json'))"
+   sudo shpd-mail config-check
    ```
-3. Chybějící `hosts` pole v lookup.json.
 
 ## `451 4.3.0 Temporary failure` od LMTP receiveru
 
@@ -185,10 +186,10 @@ status=deferred (host ... said: 451 4.3.0 Temporary failure)
 
 ## Mail přijat, ale worker nic nedělá
 
-1. `systemctl status shipard-mail-router-worker` — běží?
+1. `sudo shpd-mail status` — běží worker? je v queue `pending`?
 2. `journalctl -u shipard-mail-router-worker -n 50`
-3. `shipard-mail-router-admin stats` — je v queue `pending`?
-4. Má DS v lookup.json platnou `api_url`?
+3. `sudo shpd-mail stats` — jak stará je nejstarší čekající zpráva?
+4. Má DS v lookup.json platnou `api_url`? `sudo shpd-mail lookup show <adresa>`
 5. Ověř, že je endpoint dostupný z routeru:
    ```bash
    curl -I https://api-url.example.com/api/v1/_mail/incoming
@@ -229,7 +230,7 @@ Server zamítl validaci. Typické důvody:
 - `mailbox` neexistuje — admin ho smazal, nebo DS nemá žádnou
   `is_default=1`. Na shpd straně: `bin/shpd-ds mail-router-bootstrap`.
 
-Detailní důvod: `shipard-mail-router-admin list-dlq`.
+Detailní důvod: `sudo shpd-mail dlq`.
 
 ## HTTP 500 × 4 → DLQ
 
@@ -241,12 +242,12 @@ shpd opakovaně selhává. Problém je na shpd straně, ne v routeru.
 
 ## Worker restart loop
 
-Typicky chyba v `config.yaml`. `systemctl status` ukáže `exit-code=2`.
-Otestuj parsování:
+Typicky chyba v `config.yaml`. Služba při startu config validuje a při
+chybě skončí s exit 1 a seznamem chyb s cestou klíče v journalu. Totéž
+bez restartů:
 
 ```bash
-sudo -u shipard-mail-router /opt/shipard-mail-router/venv/bin/python3 \
-    -c "from mail_router.config import Config; Config.load('/etc/shipard-mail-router/config.yaml')"
+sudo shpd-mail config-check
 ```
 
 ## Lookup.json se nereloaduje
@@ -261,10 +262,8 @@ sudo -u shipard-mail-router /opt/shipard-mail-router/venv/bin/python3 \
   ```bash
   stat /etc/shipard-mail-router/lookup.json
   ```
-- Syntakticky chybný JSON — reload selže tiše, starý obsah zůstává. Check v logu:
-  ```bash
-  journalctl -u 'shipard-mail-router-*' --since "1 min ago" | grep -i lookup
-  ```
+- Chybný JSON nebo obsah — reload se odmítne (log `lookup_invalid`)
+  a policy do opravy odpovídá DEFER. Důvod: `sudo shpd-mail config-check`.
 
 Workaround: po změně `lookup.json` udělej `systemctl restart shipard-mail-router.target`.
 
@@ -275,10 +274,9 @@ Workaround: po změně `lookup.json` udělej `systemctl restart shipard-mail-rou
 **Diagnostika:**
 
 ```bash
-systemctl list-timers shipard-mail-router-lookup-sync.timer
-journalctl -u shipard-mail-router-lookup-sync -n 20
-# ruční běh:
-sudo -u shipard-mail-router /opt/shipard-mail-router/venv/bin/shipard-mail-router-lookup-sync
+sudo shpd-mail status        # timer, poslední běh a výsledek, ETag, čas změny lookupu
+sudo shpd-mail lookup-sync   # ruční běh přes systemd + výpis z journalu
+sudo shpd-mail doctor        # řádek „lookup-sync URL: HTTP …“ (jen GET, nic nezapíše)
 ```
 
 **Příčiny podle logu:**
@@ -303,7 +301,7 @@ body-prefix)`.
 
 ## Queue roste nekontrolovaně (`pending` stoupá)
 
-1. Ověř, že worker běží: `systemctl status shipard-mail-router-worker`.
+1. Ověř, že worker běží: `sudo shpd-mail status`.
 2. Ověř, že shpd endpoint odpovídá: `curl -I <api_url>/api/v1/_mail/incoming`.
 3. Zkontroluj, jestli worker neběží v retry loopu:
    ```sql
@@ -322,8 +320,13 @@ Alert při `pending > queue_size_threshold` (default 100) pošle mail adminovi.
 **Typická příčina po LXC restartu:** pořadí služeb. Bind mount vyžaduje, aby
 router už vytvořil `/run/shipard-mail-router/`. Při bootu to probíhá paralelně.
 
-**Fix:** v `/etc/systemd/system/shipard-mail-router-receiver.service` přidej
-explicitní dependency:
+**Fix:** přidej explicitní dependency jako drop-in (unit v
+`/etc/systemd/system/` přepíše `shpd-mail upgrade` a `doctor` ruční úpravu
+hlásí jako rozdíl proti repu):
+
+```bash
+sudo systemctl edit shipard-mail-router-receiver.service
+```
 
 ```ini
 [Unit]
@@ -338,4 +341,5 @@ neseknout, pokud mount na začátku selže.
 /run/shipard-mail-router  /var/spool/postfix/var/run/shipard-mail-router  none  bind,nofail  0 0
 ```
 
-Po prvním startu routeru pak ručně `mount -a`.
+Po prvním startu routeru pak ručně
+`sudo mount /var/spool/postfix/var/run/shipard-mail-router` (ne `mount -a`).

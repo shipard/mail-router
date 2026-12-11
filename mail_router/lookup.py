@@ -109,6 +109,9 @@ class LookupTable:
     def _load(self) -> None:
         try:
             raw = json.loads(self._path.read_text())
+        except json.JSONDecodeError as exc:
+            log.error("lookup_invalid", extra={"path": str(self._path), "errors": [str(exc)]})
+            raise
         except FileNotFoundError:
             log.warning("lookup_file_missing", extra={"path": str(self._path)})
             self._hosts = frozenset()

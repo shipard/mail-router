@@ -35,15 +35,17 @@ Kontrakty žijí **v hlavním repu**, tady se nekopírují a nemění:
 
 | Dokument | Co v něm je |
 |---|---|
+| `docs/README.md` | index dokumentace a kontraktů |
 | `docs/architecture.md` | tři procesy, adresy, idempotence, retry a dead letter, durabilita |
 | `docs/operations.md` | runbook správce: health check, fronta, replay, rotace tokenu, zálohy, logy (`event=…`) |
 | `docs/troubleshooting.md` | známé chyby (sockety v chrootu Postfixu, sandbox systemd, stožené mounty) |
-| `deploy/README.md` | nasazení na čistý kontejner, Postfix, TLS |
+| `deploy/README.md` | `shpd-mail install`, Postfix, TLS, upgrade, převod ze staré instalace |
 | `tasks/` | zadání; `tasks/phase1.md` = původní MVP |
 
 ## Architektura
 
 ```
+bin/shpd-mail        # CLI pro správce (bash): install, upgrade, status, doctor, …
 mail_router/
 ├── policy.py        # policy server Postfixu (verdikt RCPT, jen lookup, žádná síť)
 ├── receiver.py      # LMTP receiver → zápis do fronty, 250 až po COMMIT
@@ -55,14 +57,17 @@ mail_router/
 ├── parser.py        # MIME → ParsedEmail
 ├── client.py        # HTTP klient /_mail/incoming
 ├── alerts.py        # e-mailová upozornění s throttlingem
-├── config.py        # config.yaml → dataclassy
-├── cli.py           # entry pointy procesů a admin podpříkazy
+├── config.py        # config.yaml → validace (jediná) → dataclassy
+├── cli.py           # entry pointy procesů
+├── admin.py         # shipard-mail-router-admin: datové podpříkazy pro shpd-mail
 └── models.py, logging_setup.py
-deploy/              # systemd unity, příklad main.cf, fstab, šablony configu
+deploy/              # packages.txt, šablony configu a lookupu, systemd unity, main.cf, fstab
+scripts/             # tasks-index.py, check-sensitive.py (kopie z hlavního repa)
 tests/unit/, tests/integration/, tests/fakes/
 ```
 
-Závislosti tečou jedním směrem: `cli` → procesy (`policy`, `receiver`,
+Závislosti tečou jedním směrem: `bin/shpd-mail` → `admin` / systemd;
+`cli`, `admin` → procesy (`policy`, `receiver`,
 `worker`, `lookup_sync`) → `queue`, `lookup`, `client`, `parser`,
 `address` → `models`, `config`. Procesy spolu mluví jen přes frontu
 a `lookup.json`, nikdy přímo.
@@ -84,6 +89,12 @@ a `lookup.json`, nikdy přímo.
 - **Logy** jsou JSON do journalu, jeden záznam na řádek s `event=<název>`;
   názvy eventů jsou anglicky a stabilní — správce na ně grepuje
   (`docs/operations.md` → Logy). Nový event zapiš do té tabulky.
+- **`shpd-mail` je bash** a musí fungovat bez venv (`install`, `doctor`,
+  `logs`, `--help`); co potřebuje data, patří do `admin.py`. Celý skript
+  je ve funkcích s `main "$@"` na posledním řádku — `upgrade` přepisuje
+  skript, který zrovna běží. `shellcheck` bez nálezů.
+- **Config** se validuje jen v `config.check()`; nová volba = klíč ve
+  schématu `config.py`, default, šablona `deploy/config.example.yaml`.
 - **Jazyk**: dokumentace, tasky a commity česky; identifikátory, log eventy
   a komentáře v kódu anglicky.
 - **Commity** s prefixem typu a oblasti a číslem issue
@@ -101,14 +112,23 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 .venv/bin/pytest                    # všechny testy
 .venv/bin/pytest tests/unit/test_address.py -q   # cíleně
 .venv/bin/ruff check .
+.venv/bin/shellcheck bin/shpd-mail .githooks/pre-commit
+git config core.hooksPath .githooks # pre-commit: citlivé údaje + tasks-index
+python3 scripts/tasks-index.py      # po změně hlavičky **Stav:**
 ```
 
-Na stroji (dnes, než vznikne `shpd-mail` — viz otevřené úkoly):
+Na stroji (`sudo` stačí, CLI se přepne pod uživatele služby):
 
 ```bash
-sudo -u shipard-mail-router /opt/shipard-mail-router/venv/bin/shipard-mail-router-admin stats
-journalctl -u 'shipard-mail-router*' -f
+sudo shpd-mail status               # verze, git hash, unity, fronta, lookup
+sudo shpd-mail doctor               # OK / WARN / FAIL
+sudo shpd-mail lookup show firma-xyz+faktury@shipard.email
+sudo shpd-mail logs -f
+sudo shpd-mail upgrade --dry-run
 ```
+
+Instalace a upgrade jen z klonu v `/opt/shipard-mail-router/src`. Ověřovat
+na čistém kontejneru Ubuntu 24.04, nikdy na stroji s reálnou poštou.
 
 ## Otevřené úkoly
 

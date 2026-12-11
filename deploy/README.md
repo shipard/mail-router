@@ -1,42 +1,59 @@
 # Deployment — shipard-mail-router
 
-End-to-end: čistý LXC s Ubuntu 24.04 → funkční mail-router ve 10 minutách.
+Čistý kontejner s Ubuntu 24.04 → funkční mail-router. Všechno, co jde
+udělat skriptem, dělá `shpd-mail install`; ručně zůstává DNS, TLS
+a `main.cf` Postfixu.
 
 ## 1. Prerekvizity
 
-```bash
-apt update
-apt install -y python3 python3-venv postfix swaks
-```
-
 Nakonfiguruj DNS: `mail.shipard.email` a `MX` pro `shipard.email` směrují
-na IP tohoto LXC. TLS cert přes certbot:
+na IP tohoto kontejneru. TLS cert přes certbot:
 
 ```bash
-apt install -y certbot
-certbot certonly --standalone -d mail.shipard.email
+sudo apt-get install -y certbot
+sudo certbot certonly --standalone -d mail.shipard.email
 ```
 
 ## 2. Instalace
 
 ```bash
-git clone https://github.com/shipard/mail-router.git /tmp/mail-router
-cd /tmp/mail-router
-sudo ./install.sh
+sudo apt-get install -y git
+sudo git clone https://github.com/shipard/mail-router /opt/shipard-mail-router/src
+sudo /opt/shipard-mail-router/src/bin/shpd-mail install
 ```
 
-Vytvoří:
-- uživatele `shipard-mail-router`
-- `/opt/shipard-mail-router/venv` s nainstalovaným balíčkem
-- `/etc/shipard-mail-router/{config,lookup}.yaml|json` (jen pokud chybí — NEpřepisuje)
-- `/var/lib/shipard-mail-router/` (pro `queue.db`)
-- systemd units v `/etc/systemd/system/`
+Klon musí ležet v `/opt/shipard-mail-router/src` — z něj dělá `upgrade`
+`git pull`. `install` je idempotentní (druhé spuštění nic nezmění) a:
+
+- doinstaluje chybějící OS balíčky z [`packages.txt`](packages.txt)
+  (Python, git, Postfix, sqlite3, …),
+- založí uživatele `shipard-mail-router` a předá mu klon,
+- vytvoří `/opt/shipard-mail-router/venv` a nainstaluje balíček
+  (needitovatelně — běžící služby nevidí rozpracovaný pull),
+- vytvoří symlink `/usr/bin/shpd-mail`,
+- zkopíruje šablony [`config.example.yaml`](config.example.yaml)
+  a [`lookup.example.json`](lookup.example.json) do
+  `/etc/shipard-mail-router/` — **jen když cíl chybí**, nikdy nepřepíše,
+- nainstaluje systemd unity z [`systemd/`](systemd/) a udělá `daemon-reload`,
+- přidá bind mount socketů do chrootu Postfixu do `/etc/fstab`
+  (připojí ho, jen když ještě připojený není) a přidá uživatele `postfix`
+  do skupiny `shipard-mail-router`.
+
+**Službu nespouští** a na konci vypíše další kroky.
 
 ## 3. Konfigurace
 
 ### `/etc/shipard-mail-router/config.yaml`
 
-Defaultní hodnoty jsou dobré; nastav jen `alerts.to_addresses`.
+Defaultní hodnoty jsou dobré; nastav `alerts.to_addresses`. Ověření:
+
+```bash
+sudo shpd-mail config-check
+```
+
+Validace je jedna pro start služeb, `config-check` i `doctor`: chybějící
+povinný klíč, špatný typ nebo záporná hodnota = chyba s cestou klíče
+(`worker.backoff: …`), neznámý klíč = varování.
 
 ### `/etc/shipard-mail-router/lookup.json`
 
@@ -52,10 +69,13 @@ Defaultní hodnoty jsou dobré; nastav jen `alerts.to_addresses`.
 }
 ```
 
-- `hosts` — domény, které router přijímá (musí odpovídat `virtual_mailbox_domains` v Postfixu).
-- `data_sources[<ds_id>]` — každý DS (hash-id i web-id slug) má `api_url` (origin bez cesty) a `api_token`.
+- `hosts` — domény, které router přijímá (musí odpovídat
+  `virtual_mailbox_domains` v Postfixu; `doctor` to kontroluje).
+- `data_sources[<ds_id>]` — každý DS (hash-id i web-id slug) má `api_url`
+  (origin bez cesty) a `api_token`.
 
-Změny souboru se načtou za běhu (mtime poll). Není potřeba restart.
+Změny souboru se načtou za běhu (mtime poll), restart není potřeba.
+Jak router adresu vidí: `sudo shpd-mail lookup show firma-xyz+faktury@shipard.email`.
 
 ### Automatická synchronizace z hostingu (lookup-sync)
 
@@ -67,84 +87,111 @@ v `config.yaml` (viz `config.example.yaml`) + timer
 a atomicky přepíše `lookup.json` — mtime watch ho načte bez restartu.
 ETag cache (`lookup.json.etag`) drží běhy laciné (304).
 
-Výpadek hostingu nevadí — router jede dál na poslední stažený (stale)
-lookup, pošta se neztrácí. Ruční editace `lookup.json` zůstává možná,
-další úspěšný sync ji ale přepíše.
+Výpadek hostingu nevadí — router jede dál na poslední stažený lookup,
+pošta se neztrácí. Ruční editace `lookup.json` zůstává možná, další
+úspěšný sync ji ale přepíše.
 
-Postup napojení na hosting: `docs/operations/mail-router.md` v repu
-`nov_shipard`.
+Postup napojení na hosting: `shipard:docs/operations/mail-router.md`.
 
 ## 4. Postfix
 
 Postfix běží chrootovaně pod `/var/spool/postfix/` a bez pomoci **nevidí**
-sockety v `/run/shipard-mail-router/`. `install.sh` to řeší automaticky přes
-bind mount v `/etc/fstab` — viz `deploy/fstab.example`.
+sockety v `/run/shipard-mail-router/`. Bind mount v `/etc/fstab`
+(viz [`fstab.example`](fstab.example)) a členství `postfix` ve skupině
+routeru zařídí `shpd-mail install`.
 
-Uprav `/etc/postfix/main.cf` podle `deploy/postfix/main.cf.example` — merge bloku
-"shipard-mail-router", nenahrazuj celý soubor. Pak:
-
-```bash
-usermod -aG shipard-mail-router postfix  # umožní postfixu číst sockety
-systemctl restart postfix
-```
-
-Ověř, že Postfix vidí sockety uvnitř chrootu:
+`main.cf` zůstává ruční krok: merge bloku „shipard-mail-router“
+z [`postfix/main.cf.example`](postfix/main.cf.example) do
+`/etc/postfix/main.cf` — nenahrazuj celý soubor. Pak:
 
 ```bash
-ls /var/spool/postfix/var/run/shipard-mail-router/
-# expect: lmtp.sock  policy.sock
+sudo systemctl restart postfix   # restart i kvůli nové skupině
 ```
 
-Pokud sockety chybí, spusť `mount -a` a restartuj `shipard-mail-router.target`.
+`shpd-mail doctor` kontroluje `virtual_transport`,
+`smtpd_recipient_restrictions` (policy server) a `virtual_mailbox_domains`
+proti `hosts` z lookupu.
 
 ## 5. Spuštění
 
 ```bash
-systemctl enable --now shipard-mail-router.target
+sudo systemctl enable --now shipard-mail-router.target shipard-mail-router-prune.timer
 
-# volitelně — synchronizace lookup.json z hostingu (vyžaduje sekci
-# lookup_sync v config.yaml):
-systemctl enable --now shipard-mail-router-lookup-sync.timer
+# volitelně — synchronizace lookup.json z hostingu (sekce lookup_sync):
+sudo systemctl enable --now shipard-mail-router-lookup-sync.timer
+```
+
+`shipard-mail-router-prune.timer` jednou denně maže doručené zprávy
+starší než `queue.prune_delivered_days` (výchozí 7).
+
+Po **prvním** startu existuje `/run/shipard-mail-router/` a teprve teď
+jde připojit bind mount (jen tenhle jeden, nikdy `mount -a`):
+
+```bash
+mountpoint -q /var/spool/postfix/var/run/shipard-mail-router \
+    || sudo mount /var/spool/postfix/var/run/shipard-mail-router
 ```
 
 Ověř:
 
 ```bash
-systemctl status shipard-mail-router.target
-journalctl -u shipard-mail-router-receiver -f
-
-# lookup-sync (pokud zapnutý):
-systemctl list-timers shipard-mail-router-lookup-sync.timer
-journalctl -u shipard-mail-router-lookup-sync -n 20
+sudo shpd-mail doctor     # OK / WARN / FAIL, exit 1 jen při FAIL
+sudo shpd-mail status     # verze, git hash, unity, fronta, lookup
+sudo shpd-mail logs -f
 ```
 
 ## 6. Smoke test
 
-```bash
-deploy/test-mail.sh firma-xyz@shipard.email
-# nebo:
-swaks --to firma-xyz@shipard.email --from me@elsewhere.com --server localhost:25
-```
-
-Ověř v queue:
+Jen proti zdroji dat s třídou `free` na vývojovém serveru — doručení
+zprávy je zápis do zdroje dat.
 
 ```bash
-sudo -u shipard-mail-router /opt/shipard-mail-router/venv/bin/shipard-mail-router-admin stats
-sudo -u shipard-mail-router /opt/shipard-mail-router/venv/bin/shipard-mail-router-admin list-dlq
+deploy/test-mail.sh firma-xyz@shipard.email      # potřebuje swaks
+sudo shpd-mail stats
+sudo shpd-mail dlq
 ```
 
 ## 7. Upgrade
 
-Pull nový kód, znovu spusť `install.sh`:
-
 ```bash
-cd /tmp/mail-router && git pull
-sudo ./install.sh
-systemctl restart shipard-mail-router.target
+sudo shpd-mail upgrade --dry-run   # příchozí commity a plán, nic nemění
+sudo shpd-mail upgrade
 ```
 
-`install.sh` je idempotentní — existující configy nepřepíše.
+Sekvence (`shipard:docs/services.md` §4): čistý worktree a ne detached
+HEAD → `git fetch` a výpis příchozích commitů → `git pull --ff-only` →
+podmíněně: změna `deploy/packages.txt` → doinstalovat balíčky; změna
+`pyproject.toml` → `pip install` se závislostmi; změna `mail_router/` →
+`pip install --no-deps`; změna `deploy/systemd/` → unity a
+`daemon-reload` → restart `shipard-mail-router.target` jen při změně
+kódu nebo unit (a jen když běží) → `status`. Commit jen do `docs/`
+služby nerestartuje. `--full` vynutí všechny kroky.
 
-## 8. Troubleshooting
+`upgrade` nesahá na mounty ani na `/etc/shipard-mail-router/`. Nová
+volba configu se v šabloně objeví, ale do existujícího configu ji musí
+dopsat správce (`config-check` hlásí jen neznámé klíče, chybějící
+volitelné mají default).
 
-Viz `docs/troubleshooting.md`.
+## 8. Převod instalace z `install.sh`
+
+Instalace z doby před `shpd-mail` (klon kdekoli, `sudo ./install.sh`) se
+převede takto — config, lookup a fronta zůstanou, krátký výpadek příjmu
+nevadí (Postfix poštu podrží a zkusí znovu):
+
+```bash
+sudo apt-get install -y git
+sudo git clone https://github.com/shipard/mail-router /opt/shipard-mail-router/src
+sudo /opt/shipard-mail-router/src/bin/shpd-mail install
+sudo systemctl restart shipard-mail-router.target
+sudo systemctl enable --now shipard-mail-router-prune.timer
+sudo shpd-mail doctor
+```
+
+- `install` přepíše starý balíček ve venv novým z klonu a doinstaluje
+  nové unity (úklidový timer); `fstab` a skupinu `postfix` jen ověří.
+- Ruční cron s `prune-delivered`, pokud nějaký vznikl, smaž — dělá to timer.
+- Starý klon (např. `/tmp/mail-router`) už není potřeba.
+
+## 9. Troubleshooting
+
+Viz [`docs/troubleshooting.md`](../docs/troubleshooting.md).

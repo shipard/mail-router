@@ -1,14 +1,11 @@
 # shipard-mail-router
 
-Mail-router daemon pro [Shipard](https://shipard.com). Přijímá e-maily přes
-Postfix (LMTP), validuje příjemce proti lookup tabulce (SMTP policy server),
-parsuje MIME a posílá je do shpd serveru přes HTTP API
-(`POST /api/v1/_mail/incoming`).
-
-Mezi přijetím a odesláním stojí perzistentní SQLite queue s retry + dead-letter
-— mail je tak chráněný před ztrátou i když shpd server není dostupný.
-
-## Architektura
+Mail-router pro [Shipard](https://shipard.com). Přijímá poštu pro zdroje
+dat (`<zdroj dat>[+|--<schránka>]@<doména>`) z Postfixu přes LMTP,
+příjemce ověřuje proti lookup tabulce (policy server) a zprávy doručuje
+do zdrojů dat přes HTTP API (`POST /api/v1/_mail/incoming`). Mezi příjmem
+a doručením stojí SQLite fronta s retry a dead letterem — výpadek serveru
+poštu neztratí.
 
 ```
 Internet → Postfix(:25)
@@ -22,47 +19,35 @@ Internet → Postfix(:25)
                                        worker ──HTTP──→ shpd
 ```
 
-Tři samostatné procesy, jedna codebase, tři systemd services.
-Detaily a rozhodovací pozadí: [`docs/architecture.md`](docs/architecture.md).
+## Instalace
 
-## Rychlý start (dev)
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e '.[dev]'
-pytest
-```
-
-## Produkční deploy (LXC)
+Na čistém Ubuntu 24.04:
 
 ```bash
-sudo ./install.sh
-# poté: edit /etc/shipard-mail-router/{config.yaml,lookup.json}
-sudo systemctl enable --now shipard-mail-router.target
-# volitelně — lookup.json plní hosting (sekce lookup_sync v config.yaml):
-sudo systemctl enable --now shipard-mail-router-lookup-sync.timer
+sudo apt-get install -y git
+sudo git clone https://github.com/shipard/mail-router /opt/shipard-mail-router/src && sudo /opt/shipard-mail-router/src/bin/shpd-mail install
 ```
 
-Detailní návod: [`deploy/README.md`](deploy/README.md).
+`install` je idempotentní a službu nestartuje — na konci vypíše další
+kroky (config, `main.cf` Postfixu, start). Pak už jen `sudo shpd-mail
+<verb>`: `status`, `doctor`, `upgrade`, `logs`, `stats`, … (`--help`).
 
-## Operační runbook
+Podrobně: [`deploy/README.md`](deploy/README.md).
 
-- [`docs/operations.md`](docs/operations.md) — co dělat, když: mail nedoručen, queue roste, token vyexpiroval, DS se přejmenuje.
-- [`docs/troubleshooting.md`](docs/troubleshooting.md) — časté chyby.
+## Odkazy
 
-## Scope
+- [`docs/README.md`](docs/README.md) — index dokumentace (architektura, runbook, troubleshooting)
+- [`CLAUDE.md`](CLAUDE.md) — pro vývojáře a agenty: kontrakty vůči `shpd`, konvence, příkazy
+- [`tasks/`](tasks/README.md) — zadání a jejich stav
+- Standard komponenty: `shipard:docs/services.md`; design: [#208](https://github.com/shipard/shipard/issues/208)
 
-MVP (fáze 1) pokrývá:
+## Vývoj
 
-- Inbound mail přes SMTP → LMTP → HTTP API
-- Policy server pro validaci příjemců v `RCPT TO`
-- Retry + dead-letter s exponenciálním backoff
-- E-mail alerty při dead-letter / queue backlog
-- Idempotentní doručení podle RFC Message-ID
-- systemd + Postfix integrace, install skript
-
-Mimo MVP: IMAP poll, web UI, metrics, outbound mail, HA.
+```bash
+python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
+.venv/bin/pytest && .venv/bin/ruff check . && .venv/bin/shellcheck bin/shpd-mail
+git config core.hooksPath .githooks
+```
 
 ## Licence
 

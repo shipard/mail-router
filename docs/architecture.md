@@ -93,7 +93,8 @@ Klíč: `sha256(domain + "/" + local_part + "/" + message_id)`.
   Po `max_attempts` (default 4) → `dead_letter`.
 
 Dead-letter neexpiruje — admin ho řeší ručně přes
-`shipard-mail-router-admin list-dlq`.
+`shpd-mail dlq`. Doručené zprávy maže jednou denně
+`shipard-mail-router-prune.timer` (`queue.prune_delivered_days`).
 
 ## Durability
 
@@ -102,6 +103,24 @@ Dead-letter neexpiruje — admin ho řeší ručně přes
 - Crash workera během HTTP calla → řádek zůstane `in_flight`. Při startu
   worker `requeue_in_flight()` vrátí vše zpět na `pending`. Idempotency na
   shpd straně chrání před duplikátem.
+
+## Správa: `shpd-mail`
+
+Jediný vstupní bod pro správce je `bin/shpd-mail` (bash, symlink
+`/usr/bin/shpd-mail`; `shipard:docs/services.md` §4). Bash proto, aby
+`install`, `doctor`, `logs` a `--help` fungovaly i bez venv. Datové
+operace volá přes `venv/bin/shipard-mail-router-admin`
+(`mail_router/admin.py`) pod uživatelem služby — z roota přes `runuser`.
+
+- **Validace configu** je jedna (`mail_router.config.check`) a volá se při
+  startu každého procesu, z `config-check` a z `doctor`. Validace
+  `lookup.json` je taky jedna (`mail_router.lookup.lookup_problems`) pro
+  `LookupTable`, lookup-sync i `config-check`.
+- **Verdikt policy** počítá `mail_router.policy.evaluate_recipient()` —
+  stejná funkce pro policy server i `shpd-mail lookup show`.
+- **Instalace** je needitovatelná (`pip install <src>`): běžící procesy
+  nikdy nevidí pracovní strom uprostřed `git pull`. `upgrade` podle diffu
+  rozhodne, co přeinstalovat a jestli restartovat.
 
 ## Co je mimo MVP
 
