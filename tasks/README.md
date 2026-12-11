@@ -16,13 +16,15 @@ navazují.
 
 ## Stav
 
-Celkem 4 tasků: **hotovo** 4.
+Celkem 5 tasků: **naplánováno** 1 · **hotovo** 4.
 
 Zdroj pravdy je řádek `**Stav:**` v hlavičce každého tasku; tato
 tabulka je generovaná (`scripts/tasks-index.py`). Hotové tasky se
 nevypisují — níže je jen to, co není dokončené.
 
-Všechny tasky jsou hotové.
+| Task | Stav | Poznámka |
+|------|------|----------|
+| `hosting-report.md` | naplánováno | #208 D9–D14; nejdřív `shipard:tasks/hosting-mail-router-report.md` |
 
 <!-- STAV:END -->
 
@@ -34,6 +36,7 @@ Všechny tasky jsou hotové.
 | [`standard-compliance.md`](standard-compliance.md) | #208 etapa 1 — soulad se standardem, CLI `shpd-mail` |
 | [`receipt-journal.md`](receipt-journal.md) | #208 etapa 2 — deník příjmu, `trace`, verby fronty (D3) |
 | [`systemd-target-wants.md`](systemd-target-wants.md) | zastavení workeru nesmí zastavit příjem (`Wants=` v targetu) |
+| [`hosting-report.md`](hosting-report.md) | #208 etapa 3 — report stavu a denních počtů do hostingu (D9–D14) |
 
 ---
 
