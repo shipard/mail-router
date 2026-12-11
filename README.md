@@ -21,7 +21,7 @@ Internet → Postfix(:25)
 
 ## Instalace
 
-Na čistém Ubuntu 24.04:
+Na čistém Ubuntu 26.04 LTS:
 
 ```bash
 sudo apt-get install -y git

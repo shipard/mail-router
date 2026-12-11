@@ -128,7 +128,7 @@ sudo shpd-mail upgrade --dry-run
 ```
 
 Instalace a upgrade jen z klonu v `/opt/shipard-mail-router/src`. Ověřovat
-na čistém kontejneru Ubuntu 24.04, nikdy na stroji s reálnou poštou.
+na čistém kontejneru Ubuntu 26.04 LTS, nikdy na stroji s reálnou poštou.
 
 ## Otevřené úkoly
 

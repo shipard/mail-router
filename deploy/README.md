@@ -1,6 +1,6 @@
 # Deployment — shipard-mail-router
 
-Čistý kontejner s Ubuntu 24.04 → funkční mail-router. Všechno, co jde
+Čistý kontejner s Ubuntu 26.04 LTS → funkční mail-router. Všechno, co jde
 udělat skriptem, dělá `shpd-mail install`; ručně zůstává DNS, TLS
 a `main.cf` Postfixu.
 
