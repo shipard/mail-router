@@ -1,6 +1,6 @@
 # Shipard Mail Router — Fáze 1 (MVP)
 
-**Status:** Draft k odsouhlasení
+**Stav:** hotovo — MVP nasazené na testovací instanci; další etapy v #208
 **Cíl fáze:** Minimální funkční mail-router daemon který:
 1. Přijímá e-maily z Postfixu přes LMTP
 2. Validuje příjemce proti lookup tabulce (SMTP policy server)

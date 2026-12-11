@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+#
+# pre-commit: citlivé údaje ve staged souborech a soulad souhrnu stavů
+# tasků (tasks/README.md) s hlavičkami `**Stav:**` — jako v hlavním repu.
+#
+# Zapnutí v klonu:  git config core.hooksPath .githooks
+
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+
+if ! command -v python3 >/dev/null 2>&1; then
+    exit 0
+fi
+
+if ! python3 "$REPO_ROOT/scripts/check-sensitive.py"; then
+    echo ""
+    echo "==> Commit zastaven: ve staged souborech jsou citlivé údaje."
+    echo "    Repozitář je veřejný — anonymizuj před commitem."
+    echo ""
+    exit 1
+fi
+
+if ! python3 "$REPO_ROOT/scripts/tasks-index.py" --check; then
+    echo ""
+    echo "==> Commit zastaven: souhrn stavů tasků není aktuální."
+    echo "    Spusť:  python3 scripts/tasks-index.py"
+    echo "    Pak:    git add tasks/README.md"
+    echo ""
+    exit 1
+fi
