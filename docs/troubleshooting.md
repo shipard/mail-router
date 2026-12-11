@@ -40,6 +40,22 @@ ls /var/spool/postfix/var/run/shipard-mail-router/
 Pokud `mount` selže s "source does not exist", router ještě neběží —
 nejdřív `systemctl start shipard-mail-router.target`, pak `mount`.
 
+### Varianta: sockety zmizely po zastavení workera
+
+**Symptom (potkáno 2026-12-11 na kontejneru, #208):** po
+`systemctl stop shipard-mail-router-worker` je neaktivní i target, policy
+a receiver, v `/run/shipard-mail-router/` nejsou sockety a Postfix
+odkládá poštu s `lmtp.sock: No such file or directory`.
+
+**Příčina:** unity před verzí s opravou měly v targetu `Requires=` na
+všechny tři služby. Zastavení jedné služby zastavilo target a ten přes
+`PartOf=` zbylé dvě.
+
+**Fix:** `sudo shpd-mail upgrade` (nebo `--full`) nahraje target
+s `Wants=`; potom `sudo systemctl start shipard-mail-router.target`.
+Od té doby stop, restart i pád jedné služby ostatní nezastaví
+(`docs/operations.md` → Systemd management).
+
 ## Services selhávají s `Read-only file system`
 
 **Symptom:** `journalctl` ukazuje:
@@ -205,7 +221,9 @@ status=deferred (host ... said: 451 4.3.0 Temporary failure)
 
 ## Mail přijat, ale worker nic nedělá
 
-1. `sudo shpd-mail status` — běží worker? je v queue `pending`?
+1. `sudo shpd-mail status` — běží worker? je v queue `pending`? Target
+   může být `active` i se zastaveným workerem (`Wants=`), rozhoduje řádek
+   `shipard-mail-router-worker.service`.
 2. `journalctl -u shipard-mail-router-worker -n 50`
 3. `sudo shpd-mail stats` — jak stará je nejstarší čekající zpráva?
 4. Má DS v lookup.json platnou `api_url`? `sudo shpd-mail lookup show <adresa>`

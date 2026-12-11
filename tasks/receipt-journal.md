@@ -224,8 +224,8 @@ kterém běžela instalace z etapy 1 (`b594129`):
 
 **Nalezeno, mimo rozsah:** `systemctl stop shipard-mail-router-worker`
 zastaví celý router včetně příjmu — target má na službu `Requires=`
-a policy s receiverem jsou `PartOf=` targetu. Oprava (`Wants=`) patří do
-samostatného commitu.
+a policy s receiverem jsou `PartOf=` targetu. Opraveno samostatným
+commitem `fix(systemd)` (`Wants=`).
 
 Rozhodnutí oproti zadání:
 

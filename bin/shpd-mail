@@ -423,7 +423,7 @@ cmd_upgrade() {
 }
 
 # unit_state <unit> [enabled] — services are started by the target
-# (Requires=), so only the target and timers show their enablement.
+# (Wants=), so only the target and timers show their enablement.
 unit_state() {
     local active enabled=""
     active="$(systemctl is-active "$1" 2>/dev/null || true)"
@@ -595,10 +595,16 @@ cmd_doctor() {
     else
         warn "$TARGET is not active — sudo systemctl enable --now $TARGET"
     fi
-    local s
+    # The target only Wants= the services: one of them can be stopped or
+    # crashed while the target (and the other two) stay active.
+    local s impact
     for s in "${SERVICES[@]}"; do
         if [[ $ROUTER_ACTIVE -eq 1 ]] && ! systemctl is-active --quiet "shipard-mail-router-$s.service"; then
-            fail "shipard-mail-router-$s.service is not running — shpd-mail logs"
+            case $s in
+                worker) impact="mail is queued, not delivered" ;;
+                *) impact="Postfix defers incoming mail" ;;
+            esac
+            fail "shipard-mail-router-$s.service is not running ($impact) — shpd-mail logs; sudo systemctl start shipard-mail-router-$s"
         fi
     done
     if systemctl is-enabled --quiet shipard-mail-router-prune.timer 2>/dev/null; then
