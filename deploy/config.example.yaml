@@ -48,6 +48,16 @@ lookup_reload: true
 #  api_key: shpd_hk_XXXX
 #  timeout: 10
 
+# Optional: every 5 minutes report state and daily counts (7 days, no
+# addresses) to the Shipard hosting. Runs as the shipard-mail-router-report
+# oneshot (systemd timer). The api_key is the router key, usually the same
+# as in lookup_sync. Needs journal.retention_days >= 7.
+# When the section is missing, the report is off.
+#report:
+#  url:     https://portal.example.com/api/v1/_hosting/mail/report
+#  api_key: shpd_hk_XXXX
+#  timeout: 15
+
 alerts:
   enabled:      true
   smtp_host:    localhost

@@ -21,6 +21,9 @@ import yaml
 DEFAULT_CONFIG_PATH = Path(os.environ.get("SHIPARD_MAIL_ROUTER_CONFIG",
                                           "/etc/shipard-mail-router/config.yaml"))
 
+#: Days of counts in one report (§5.3a); mirrored in :mod:`mail_router.stats`.
+REPORT_DAYS = 7
+
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
 
@@ -54,6 +57,15 @@ class LookupSyncConfig:
 
 
 @dataclass
+class ReportConfig:
+    """Report of state and daily counts to the hosting (#208 D9–D14, U23)."""
+
+    url: str
+    api_key: str
+    timeout: float = 15.0
+
+
+@dataclass
 class QueueConfig:
     #: Content (raw .eml) of delivered items older than this is erased by the
     #: daily prune timer; the row (metadata) stays for journal.retention_days.
@@ -84,6 +96,7 @@ class Config:
     queue: QueueConfig = field(default_factory=QueueConfig)
     journal: JournalConfig = field(default_factory=JournalConfig)
     lookup_sync: LookupSyncConfig | None = None
+    report: ReportConfig | None = None
     log_level: str = "INFO"
 
     @classmethod
@@ -207,6 +220,15 @@ SECTIONS: dict[str, dict[str, _Key]] = {
         "api_key": _str(required=True),
         "timeout": _positive_number(),
     },
+    "report": {
+        "url": _Key(
+            lambda v: isinstance(v, str) and v.startswith(("https://", "http://")),
+            "http(s) URL",
+            required=True,
+        ),
+        "api_key": _str(required=True),
+        "timeout": _positive_number(),
+    },
 }
 
 
@@ -236,7 +258,7 @@ def validate(raw: Any, report: ConfigReport) -> None:
     for section, spec in SECTIONS.items():
         value = raw.get(section)
         if value is None:
-            continue  # absent or empty section -> defaults (lookup_sync -> disabled)
+            continue  # absent or empty section -> defaults (lookup_sync, report -> disabled)
         if not isinstance(value, dict):
             report.errors.append(f"{section}: expected a mapping, got {value!r}")
             continue
@@ -254,9 +276,11 @@ def validate(raw: Any, report: ConfigReport) -> None:
             if isinstance(addr, str) and addr.lower().endswith("@example.com"):
                 report.warnings.append(f"alerts.to_addresses: {addr} is a template placeholder")
     _check_retention(raw, report)
-    sync = raw.get("lookup_sync")
-    if isinstance(sync, dict) and "XXXX" in str(sync.get("api_key", "")):
-        report.warnings.append("lookup_sync.api_key: template placeholder, fill in")
+    for name in ("lookup_sync", "report"):
+        section = raw.get(name)
+        if isinstance(section, dict) and "XXXX" in str(section.get("api_key", "")):
+            report.warnings.append(f"{name}.api_key: template placeholder, fill in")
+    _check_report_window(raw, report)
 
 
 def _check_retention(raw: dict[str, Any], report: ConfigReport) -> None:
@@ -273,6 +297,20 @@ def _check_retention(raw: dict[str, Any], report: ConfigReport) -> None:
         )
 
 
+def _check_report_window(raw: dict[str, Any], report: ConfigReport) -> None:
+    """The report sends 7 days of counts (§5.3a); a shorter retention would
+    send zeros for days that already had mail (U23)."""
+    if not isinstance(raw.get("report"), dict):
+        return
+    journal = raw.get("journal") if isinstance(raw.get("journal"), dict) else {}
+    retention = journal.get("retention_days", JournalConfig.retention_days)
+    if _is_int(retention) and retention < REPORT_DAYS:
+        report.errors.append(
+            f"journal.retention_days: {retention} is shorter than the report window "
+            f"({REPORT_DAYS} days)"
+        )
+
+
 def _build(raw: dict[str, Any]) -> Config:
     """Construct dataclasses from an already validated document."""
     worker_raw = raw.get("worker") or {}
@@ -282,6 +320,7 @@ def _build(raw: dict[str, Any]) -> Config:
     # Optional section: absent -> None, lookup-sync refuses to run.
     # Other processes ignore it entirely.
     sync_raw = raw.get("lookup_sync") or None
+    report_raw = raw.get("report") or None
     w, a = WorkerConfig(), AlertsConfig()
     return Config(
         policy_socket=Path(raw["policy_socket"]),
@@ -319,6 +358,11 @@ def _build(raw: dict[str, Any]) -> Config:
             api_key=sync_raw["api_key"],
             timeout=float(sync_raw.get("timeout", 10)),
         ) if sync_raw is not None else None,
+        report=ReportConfig(
+            url=report_raw["url"],
+            api_key=report_raw["api_key"],
+            timeout=float(report_raw.get("timeout", ReportConfig.timeout)),
+        ) if report_raw is not None else None,
         log_level=str(raw.get("log_level", "INFO")).upper(),
     )
 

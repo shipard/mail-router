@@ -152,3 +152,42 @@ def test_retention_shorter_than_content_is_an_error(tmp_path: Path) -> None:
     # Default retention (30) vs. a longer content period counts too.
     report = check(_write(tmp_path, {**MINIMAL, "queue": {"prune_delivered_days": 60}}))
     assert any(e.startswith("journal.retention_days") for e in report.errors)
+
+
+# --- report (#208 U23) -------------------------------------------------------
+
+REPORT = {"url": "https://h/api/v1/_hosting/mail/report", "api_key": "shpd_hk_x"}
+
+
+def test_report_section(tmp_path: Path) -> None:
+    config = Config.load(_write(tmp_path, MINIMAL))
+    assert config.report is None  # no section = report off
+    config = Config.load(_write(tmp_path, {**MINIMAL, "report": REPORT}))
+    assert config.report is not None
+    assert (config.report.url, config.report.timeout) == (REPORT["url"], 15.0)
+
+
+def test_report_section_incomplete(tmp_path: Path) -> None:
+    report = check(_write(tmp_path, {**MINIMAL, "report": {"url": "ftp://h", "timeout": 0}}))
+    assert report.config is None
+    assert sorted(report.errors) == [
+        "report.api_key: required key is missing",
+        "report.timeout: expected number > 0, got 0",
+        "report.url: expected http(s) URL, got 'ftp://h'",
+    ]
+
+
+def test_report_needs_seven_days_of_retention(tmp_path: Path) -> None:
+    data = {**MINIMAL, "queue": {"prune_delivered_days": 1}, "journal": {"retention_days": 6}}
+    assert check(_write(tmp_path, data)).errors == []  # without report it is fine
+    report = check(_write(tmp_path, {**data, "report": REPORT}))
+    assert report.errors == [
+        "journal.retention_days: 6 is shorter than the report window (7 days)",
+    ]
+
+
+def test_report_placeholder_key_is_a_warning(tmp_path: Path) -> None:
+    data = {**MINIMAL, "report": {**REPORT, "api_key": "shpd_hk_XXXX"}}
+    report = check(_write(tmp_path, data))
+    assert report.errors == []
+    assert "report.api_key: template placeholder, fill in" in report.warnings

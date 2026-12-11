@@ -19,10 +19,9 @@ from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-COUNTERS = ("ok", "reject", "delivered", "dead_letter")
+from .config import REPORT_DAYS  # report window, today included (§5.3a)
 
-#: Report window (§5.3a: the router sends 7 days, today included).
-REPORT_DAYS = 7
+COUNTERS = ("ok", "reject", "delivered", "dead_letter")
 
 #: Verdicts reported as refusals (§5.3a, D11) — without the data source.
 REFUSAL_VERDICTS = ("reject", "defer")
