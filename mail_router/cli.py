@@ -19,6 +19,7 @@ from .lookup_sync import sync_once
 from .policy import PolicyServer
 from .queue import Queue
 from .receiver import LMTPReceiver
+from .report import send_once as send_report
 from .schema import SchemaTooNew
 from .worker import Worker
 
@@ -168,3 +169,17 @@ def run_lookup_sync(argv: list[str] | None = None) -> int:
         )
         return 2
     return sync_once(config)
+
+
+def run_report(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv or sys.argv[1:], "Shipard mail-router report to the hosting (oneshot)")
+    config = _load_config(args.config)
+    configure_logging(config.log_level)
+    if config.report is None:
+        print(
+            "report is not configured: add a 'report:' section "
+            "(url, api_key) to config.yaml",
+            file=sys.stderr,
+        )
+        return 2
+    return send_report(config)

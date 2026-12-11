@@ -12,12 +12,33 @@ from pathlib import Path
 from typing import Any
 
 from .config import Config
+from .journal import Journal
 from .lookup import lookup_problems
 from .queue import Queue
 
 #: lookup-sync state (U25), in the state directory next to ``queue_db``.
 #: The lookup directory (/etc) is configuration; this is runtime state.
 SYNC_STATE_NAME = "lookup-sync.json"
+
+
+class Stores:
+    """Queue and journal for read-mostly admin verbs and the report;
+    migrates like any process that opens them (#208 U12)."""
+
+    def __init__(self, config: Config) -> None:
+        self.queue = Queue(config.queue_db)
+        try:
+            self.journal = Journal(config.journal.db)
+        except BaseException:
+            self.queue.close()
+            raise
+
+    def __enter__(self) -> Stores:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.journal.close()
+        self.queue.close()
 
 
 def sync_state_path(config: Config) -> Path:

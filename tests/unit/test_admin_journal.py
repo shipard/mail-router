@@ -419,3 +419,12 @@ def test_trace_estimate_never_steals_a_claimed_row(env, capsys):
     by_instance = {tx["deliveries"][0]["verdict"]["instance"]: tx for tx in result}
     assert by_instance["other"]["deliveries"][0]["link"] == "queue_id"
     assert by_instance["solo"]["deliveries"][0]["queue"] is None
+
+
+def test_report_print_sends_nothing(env, transaction, capsys):
+    data = json.loads(_out(env, capsys, "report-print"))
+    assert data["format"] == "shpd.mailRouter.report.v1"
+    assert "@" not in json.dumps(data) and "neznamy" not in json.dumps(data)
+    status = json.loads(_out(env, capsys, "status-data"))
+    assert status["report_configured"] is False
+    assert status["lookup"]["last_sync_ok_at"] is None

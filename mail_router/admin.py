@@ -21,7 +21,7 @@ from typing import Any
 
 import httpx
 
-from . import __version__
+from . import __version__, report
 from . import journal as journal_schema
 from . import queue as queue_schema
 from .address import parse_recipient
@@ -35,6 +35,7 @@ from .policy import evaluate
 from .queue import Queue
 from .schema import inspect
 from .stats import COUNTERS, daily_counts, totals
+from .status import Stores as _Stores
 from .status import lookup_file_report, lookup_status, queue_summary
 from .trace import format_text, parse_since, trace
 
@@ -123,26 +124,6 @@ def _age(seconds: int | None) -> str:
     return f"{seconds}s"
 
 
-class _Stores:
-    """Queue and journal for read-mostly admin verbs; migrates like any
-    process that opens them (#208 U12)."""
-
-    def __init__(self, config: Config) -> None:
-        self.queue = Queue(config.queue_db)
-        try:
-            self.journal = Journal(config.journal.db)
-        except BaseException:
-            self.queue.close()
-            raise
-
-    def __enter__(self) -> _Stores:
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self.journal.close()
-        self.queue.close()
-
-
 def cmd_stats(args: argparse.Namespace) -> int:
     config = _load(args.config)
     summary = _queue_summary(config)
@@ -179,7 +160,16 @@ def cmd_status_data(args: argparse.Namespace) -> int:
         "version": __version__,
         "queue": _queue_summary(config),
         "lookup": lookup_status(config),
+        "report_configured": config.report is not None,
     })
+    return 0
+
+
+def cmd_report_print(args: argparse.Namespace) -> int:
+    """``shpd-mail report --print``: the report as it would be sent, nothing
+    sent (U29) — for checking that it carries no personal data."""
+    config = _load(args.config)
+    _print_json(report.build(config))
     return 0
 
 
@@ -609,6 +599,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("lookup-sync-probe", help="GET the lookup URL once, write nothing")
     p.set_defaults(func=cmd_lookup_sync_probe)
+
+    p = sub.add_parser("report-print", help="build the hosting report and print it, send nothing")
+    p.set_defaults(func=cmd_report_print)
 
     p = sub.add_parser("trace", help="what happened to a message (journal + queue)")
     p.add_argument("query", help="address, <message-id>, data source id, client IP, "

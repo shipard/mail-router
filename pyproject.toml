@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "shipard-mail-router"
-version = "0.2.0"
+version = "0.3.0"
 description = "Mail router daemon for Shipard — receives SMTP via Postfix, forwards to shpd HTTP API"
 readme = "README.md"
 license = "MIT"
@@ -32,6 +32,7 @@ shipard-mail-router-receiver = "mail_router.cli:run_receiver"
 shipard-mail-router-worker = "mail_router.cli:run_worker"
 shipard-mail-router-admin = "mail_router.admin:cli_main"
 shipard-mail-router-lookup-sync = "mail_router.cli:run_lookup_sync"
+shipard-mail-router-report = "mail_router.cli:run_report"
 
 [tool.setuptools.packages.find]
 include = ["mail_router*"]
