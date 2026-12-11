@@ -50,7 +50,11 @@ mail_router/
 ├── policy.py        # policy server Postfixu (verdikt RCPT, jen lookup, žádná síť)
 ├── receiver.py      # LMTP receiver → zápis do fronty, 250 až po COMMIT
 ├── worker.py        # fronta → parser → client, backoff, dead letter, upozornění
-├── queue.py         # SQLite fronta (WAL, BEGIN IMMEDIATE, idempotence)
+├── queue.py         # SQLite fronta (WAL, BEGIN IMMEDIATE, idempotence, historie pokusů)
+├── journal.py       # deník verdiktů policy (journal.db) a buffer s dávkovým zápisem
+├── schema.py        # verze schématu (user_version) a migrace obou databází
+├── trace.py         # shpd-mail trace: spojení verdiktů, fronty a pokusů
+├── stats.py         # denní počty po zdrojích dat (stats --by-ds, telemetrie)
 ├── address.py       # rozbor adresy <zdroj dat>[+|--<schránka>]@doména
 ├── lookup.py        # lookup.json s reloadem podle mtime
 ├── lookup_sync.py   # oneshot: lookup z hostingu, validace, atomický zápis
@@ -68,9 +72,9 @@ tests/unit/, tests/integration/, tests/fakes/
 
 Závislosti tečou jedním směrem: `bin/shpd-mail` → `admin` / systemd;
 `cli`, `admin` → procesy (`policy`, `receiver`,
-`worker`, `lookup_sync`) → `queue`, `lookup`, `client`, `parser`,
-`address` → `models`, `config`. Procesy spolu mluví jen přes frontu
-a `lookup.json`, nikdy přímo.
+`worker`, `lookup_sync`), `trace`, `stats` → `queue`, `journal`, `lookup`,
+`client`, `parser`, `address` → `schema`, `models`, `config`. Procesy spolu
+mluví jen přes frontu, deník a `lookup.json`, nikdy přímo.
 
 ## Klíčové konvence
 
@@ -80,10 +84,19 @@ a `lookup.json`, nikdy přímo.
 - **Žádná ztráta pošty**: receiver nesmí vrátit 250 před COMMITem; chyba
   zápisu = 451 a Postfix to zkusí znovu. Lookup-sync nikdy nepřepíše
   funkční `lookup.json` neplatným obsahem.
+- **Chyba deníku nezmění verdikt**: policy zapisuje do `journal.db` jen
+  přes `JournalBuffer` (paměť → dávka z vlákna); selhání = event
+  `journal_write_failed`, nikdy výjimka v cestě verdiktu ani čekání na disk.
+- **Schéma jen přidává**: nová verze = nová položka v `MIGRATIONS`
+  (`queue.py`, `journal.py`) s `ADD COLUMN` / `CREATE TABLE` / `CREATE INDEX`;
+  existující sloupce se nemění ani nemažou. Test migrace z předchozí verze
+  s daty (`tests/unit/test_schema.py`).
 - **Hosting router nikdy nevolá** — router si stahuje (lookup-sync)
   a v dalších etapách posílá (telemetrie, #208 D4).
-- **Osobní údaje zůstávají na routeru**: adresy a předměty jen v logu
-  a frontě na stroji, ven nanejvýš agregované počty (#208 D3, D4).
+- **Osobní údaje zůstávají na routeru**: adresy a předměty jen v logu,
+  frontě a deníku na stroji, ven nanejvýš agregované počty (#208 D3, D4).
+  Předmět ani obsah se do deníku nezapisují; obsah zprávy vypisuje jedině
+  `queue show --eml`.
 - **Tokeny**: do logů, dokumentace ani výpisů CLI nikdy celá hodnota,
   jen prefix (`shpd_ak_abcd…`).
 - **Logy** jsou JSON do journalu, jeden záznam na řádek s `event=<název>`;
@@ -123,6 +136,8 @@ Na stroji (`sudo` stačí, CLI se přepne pod uživatele služby):
 sudo shpd-mail status               # verze, git hash, unity, fronta, lookup
 sudo shpd-mail doctor               # OK / WARN / FAIL
 sudo shpd-mail lookup show firma-xyz+faktury@shipard.email
+sudo shpd-mail trace alice@example.org --since 7d   # dorazila zpráva?
+sudo shpd-mail queue list --state dead_letter
 sudo shpd-mail logs -f
 sudo shpd-mail upgrade --dry-run
 ```
@@ -136,7 +151,7 @@ na čistém kontejneru Ubuntu 26.04 LTS, nikdy na stroji s reálnou poštou.
 
 1. ~~`tasks/standard-compliance.md` — soulad se standardem a CLI `shpd-mail`~~
    (hotovo; zbývá převod testovací instance podle `deploy/README.md` §8)
-2. deník příjmu, `trace`, verby fronty (D3)
+2. `tasks/receipt-journal.md` — deník příjmu, `trace`, verby fronty (D3)
 3. telemetrie do hostingu (D4)
 4. nasazení s doménou `shpd.cz` a antispam (D7)
 5. doručení do starého Shipardu (D6)

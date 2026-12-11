@@ -14,7 +14,7 @@
                        ↓
                ┌───────────────┐   unix:/var/run/shipard-mail-router/
                │ policy server │   policy.sock  (text protocol)
-               └───────┬───────┘
+               └───────┬───────┘── verdikty (dávkou) → journal.db
                        │ lookup.json → OK / REJECT
                        ↓
                ┌───────────────┐   virtual_transport = lmtp:unix:…/lmtp.sock
@@ -92,17 +92,122 @@ Klíč: `sha256(domain + "/" + local_part + "/" + message_id)`.
 - 5xx, timeout, connection error → retry s backoff `[0, 60, 300, 1800]` s.
   Po `max_attempts` (default 4) → `dead_letter`.
 
-Dead-letter neexpiruje — admin ho řeší ručně přes
-`shpd-mail dlq`. Doručené zprávy maže jednou denně
-`shipard-mail-router-prune.timer` (`queue.prune_delivered_days`).
+Dead-letter neexpiruje — admin ho řeší přes `shpd-mail queue retry`
+nebo `queue drop` (jen nad dead letterem, hromadně jen s `--yes`).
+Úklid doručených dělá jednou denně `shipard-mail-router-prune.timer`
+ve dvou úrovních — viz [Uchování](#uchování-u8).
 
 ## Durability
 
 - SQLite v `journal_mode=WAL`, `synchronous=NORMAL`.
 - `BEGIN IMMEDIATE` v `dequeue_batch` — žádná race mezi více workery.
 - Crash workera během HTTP calla → řádek zůstane `in_flight`. Při startu
-  worker `requeue_in_flight()` vrátí vše zpět na `pending`. Idempotency na
+  worker `requeue_in_flight()` vrátí vše zpět na `pending` a rozpracovaný
+  pokus uzavře v historii jako `retry` / `worker restart`. Idempotency na
   shpd straně chrání před duplikátem.
+- Pokus o doručení (`attempts`) se zapisuje ve stejné transakci jako změna
+  stavu řádku — historie a stav se nemůžou rozejít.
+
+## Deník příjmu (#208 D3)
+
+Na otázku „dorazila zpráva od X pro zdroj dat Y?“ odpovídá
+`shpd-mail trace` (`mail_router/trace.py`) ze dvou databází.
+
+### Dvě databáze — proč (U9)
+
+| Databáze | Kdo píše | Co v ní je |
+|---|---|---|
+| `queue.db` | receiver, worker | `queue` (zpráva + metadata), `attempts` (každé volání zdroje dat) |
+| `journal.db` | policy | `rcpt_verdicts` (verdikt každého RCPT TO, i odmítnutí) |
+
+Policy musí odpovídat okamžitě; kdyby psala do `queue.db`, čekala by na
+zámek fronty (`BEGIN IMMEDIATE` workera) i na disk. Proto má vlastní
+databázi a ani do ní nepíše v cestě verdiktu: `JournalBuffer`
+(`mail_router/journal.py`) drží verdikty v paměti a úloha na pozadí je
+zapíše dávkou (každou sekundu nebo po 100) z vlákna. Zaseknutý disk
+blokuje jen to vlákno; buffer drží nejvýš 10 000 záznamů, přebytek zahodí.
+
+**Chyba deníku nikdy nezmění verdikt** ani ho nezdrží: selhaný zápis =
+`event=journal_write_failed` a zahozená dávka. Pád procesu smí ztratit
+poslední sekundu verdiktů. `journal.db` otevírá až vlákno při prvním
+zápisu — rozbitý deník nezabrání policy startovat.
+
+### Co se zapisuje (U10)
+
+Verdikt: čas, `instance`, `queue_id`, `client_address`, `client_name`,
+`helo_name`, odesílatel, příjemce, rozpoznaný zdroj dat a schránka (i u
+odmítnutí, je-li adresa rozpoznatelná), `ok` / `reject` / `defer`
+a důvod: `unknown_domain`, `malformed`, `unknown_data_source`,
+`empty_recipient`, `error`. Fronta navíc drží `message_id`, velikost,
+queue ID Postfixu, `picked_at` a historii pokusů (čas, HTTP status,
+výsledek, chyba, `idempotent_replay`).
+
+**Předmět ani obsah se do deníku nezapisují.** Obsah zprávy je jen ve
+frontě a vypíše ho jedině `shpd-mail queue show <id> --eml` (U15). Nic
+z toho neopouští stroj — ven půjdou nanejvýš agregované počty
+(`mail_router/stats.py`, etapa 3).
+
+### Propojení verdiktu a zprávy (U13)
+
+Klíčem je **queue ID Postfixu**:
+
+- **Policy** ho dostává v atributu `queue_id`, ale u prvního příjemce
+  transakce je prázdný: s výchozím `smtpd_delay_open_until_valid_rcpt = yes`
+  Postfix otevírá frontový soubor až po prvním přijatém RCPT. Od druhého
+  RCPT dál `queue_id` chodí. Všechny požadavky jedné SMTP transakce sdílí
+  atribut `instance` — přes něj `trace` přenese queue ID i na prvního
+  příjemce a výpis seskupí po transakcích.
+- **Receiver** ho čte z nejvyšší hlavičky `Received:`, kterou přidá
+  Postfix při přijetí (`… by <host> (Postfix) with ESMTPS id <queue ID> …`).
+  `XFORWARD` (`lmtp_send_xforward_command`) by vyžadoval rozšířit LMTP
+  server o ohlášení `XFORWARD` v odpovědi na `LHLO` a nepřinesl by nic
+  navíc; hlavička je k dispozici vždy, když zprávu přijal náš Postfix.
+  Když nejvyšší `Received:` není od Postfixu (např. jiný filtr před
+  routerem), queue ID je `NULL`.
+
+Kde ID chybí (zpráva bez Postfixové hlavičky, verdikty z doby před
+upgradem), `trace` páruje podle odesílatele, příjemce a času (±2 min)
+a výsledek označí jako odhad.
+
+> **Neověřeno na živém Postfixu.** Popis vychází ze `SMTPD_POLICY_README`
+> a formátu hlavičky `Received:`; ověření na Postfixu 3.10 (Ubuntu 26.04
+> LTS) čeká na kontejner — `tasks/receipt-journal.md` → Výsledek.
+
+### Uchování (U8)
+
+| Co | Jak dlouho | Kdo maže |
+|---|---|---|
+| obsah doručené zprávy (`raw_eml`) | doručení + `queue.prune_delivered_days` (7) | prune: obsah vymaže, nastaví `content_pruned_at`, řádek zůstane |
+| řádek doručené zprávy + jeho pokusy | doručení + `journal.retention_days` (30) | prune (pokusy přes `ON DELETE CASCADE`) |
+| verdikty policy | `journal.retention_days` (30) | prune |
+| `pending`, `in_flight`, `dead_letter` | dokud se nevyřeší | nikdy automaticky; dead letter jen `queue retry` / `queue drop` |
+
+`journal.retention_days` musí být ≥ `queue.prune_delivered_days` (jinak
+chyba validace): obsah bez metadat by `trace` nenašel. Úklid dělá
+`shipard-mail-router-admin prune` z denního timeru (starý název
+`prune-delivered` funguje dál).
+
+### Verze schématu (U12)
+
+`PRAGMA user_version` a číslované migrace (`mail_router/schema.py`;
+seznamy `MIGRATIONS` v `queue.py` a `journal.py`). Migrace jen přidávají
+(`CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE … ADD COLUMN`) — formát
+existujících dat se nemění a stará verze kódu nad novou databází dál
+funguje. Migraci provede první proces, který databázi otevře, pod
+`BEGIN IMMEDIATE`; ostatní počkají na zámek a najdou hotovo. Databáze
+z doby před verzováním má `user_version = 0` a migrace 1 ji díky
+`IF NOT EXISTS` jen označí.
+
+| Databáze | Verze | Obsah |
+|---|---|---|
+| `queue.db` | 1 | původní schéma |
+| `queue.db` | 2 | `message_id`, `size`, `postfix_queue_id`, `picked_at`, `content_pruned_at`, tabulka `attempts`, indexy pro `trace` |
+| `journal.db` | 1 | `rcpt_verdicts` |
+
+`shpd-mail upgrade` migruje explicitně (`admin schema-migrate`) před
+restartem. Databázi **novější než kód** (návrat na starší commit) procesy
+odmítnou (`event=schema_too_new`, exit 1) a `doctor` hlásí FAIL;
+`doctor` sám nikdy nemigruje (`schema-info` otevírá jen pro čtení).
 
 ## Správa: `shpd-mail`
 
@@ -116,8 +221,10 @@ operace volá přes `venv/bin/shipard-mail-router-admin`
   startu každého procesu, z `config-check` a z `doctor`. Validace
   `lookup.json` je taky jedna (`mail_router.lookup.lookup_problems`) pro
   `LookupTable`, lookup-sync i `config-check`.
-- **Verdikt policy** počítá `mail_router.policy.evaluate_recipient()` —
-  stejná funkce pro policy server i `shpd-mail lookup show`.
+- **Verdikt policy** počítá `mail_router.policy.evaluate()` (verdikt
+  a důvod) — stejná funkce pro policy server i `shpd-mail lookup show`.
+- **Denní počty** po zdrojích dat počítá `mail_router.stats.daily_counts()`
+  — `shpd-mail stats --by-ds` teď, telemetrie do hostingu v etapě 3.
 - **Instalace** je needitovatelná (`pip install <src>`): běžící procesy
   nikdy nevidí pracovní strom uprostřed `git pull`. `upgrade` podle diffu
   rozhodne, co přeinstalovat a jestli restartovat.

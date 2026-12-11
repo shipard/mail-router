@@ -311,6 +311,57 @@ sudo shpd-mail doctor        # řádek „lookup-sync URL: HTTP …“ (jen GET,
 - `lookup_sync_unchanged` a DS pořád chybí — DS na hostingu nemá vyplněný
   mail token nebo není `active`; zkontroluj řádek DS v evidenci hostingu.
 
+## Deník se nezapisuje (`journal_write_failed`)
+
+**Symptom:** v `shpd-mail logs` event `journal_write_failed` s `dropped`
+a `err`; `shpd-mail trace` nevidí verdikty policy (jen řádky fronty bez
+verdiktu, „no policy verdict in the journal“). **Pošta tím netrpí** —
+verdikt se počítá a posílá dřív, než se na deník vůbec sáhne.
+
+**Příčiny podle `err`:**
+
+- `unable to open database file`, `readonly database` — `journal.db` nebo
+  jeho adresář nemá zápis pro `shipard-mail-router`
+  (`ls -la /var/lib/shipard-mail-router/`). `journal.db` mimo
+  `/var/lib/shipard-mail-router` (volba `journal.db`) unit policy nepustí
+  (`ReadWritePaths`) — nech výchozí cestu.
+- `database is locked` — něco drží zápisový zámek déle než 30 s (ruční
+  `sqlite3` s otevřenou transakcí). Zavři ho.
+- `schema version … is newer` — návrat na starší kód; `shpd-mail doctor`
+  hlásí FAIL u `journal.db`, řešení `shpd-mail upgrade`.
+- `disk I/O error`, `database or disk is full` — `df -h /var/lib/shipard-mail-router`.
+- `buffer full, write too slow` — zápis nestíhá (zaseknutý disk); buffer
+  drží nejvýš 10 000 verdiktů a nejstarší zahazuje.
+
+Po odstranění příčiny se deník zapisuje zase sám od další dávky (policy
+soubor po chybě otevře znovu); restart není potřeba. Zahozené verdikty se
+nevrátí.
+
+## `trace` nenajde zprávu, kterou odesílatel poslal
+
+Postupně:
+
+1. **Časové okno** — výchozí `--since 24h`. Zkus `--since 7d`; deník
+   sahá nejdál `journal.retention_days` (30 dní).
+2. **Jiný klíč** — odesílatel mohl poslat z jiné adresy (alias, přeposílání,
+   SRS `SRS0=…@`). Hledej podle příjemce, zdroje dat
+   (`trace firma-xyz --since 2d`) nebo Message-ID z odeslané zprávy
+   (`trace '<…@…>'`).
+3. **Odmítl ji Postfix před policy** — cizí doména (`Relay access denied`),
+   velikost, TLS, blacklist:
+   ```bash
+   sudo shpd-mail trace alice@example.org --postfix --since 2d
+   ```
+4. **Nedorazila vůbec** — ani `--postfix` nic: MX záznam domény neukazuje
+   na tento server, nebo zprávu zahodil odesílající server (požádej
+   odesílatele o bounce nebo log jeho serveru).
+5. **Verdikt je, zpráva ve frontě ne** (`OK`, „not in the queue“): Postfix
+   ji ještě nedoručil přes LMTP (`postqueue -p`, `shpd-mail logs --postfix`),
+   nebo už ji smazal úklid (doručená před víc než `retention_days`).
+6. **Zpráva je, verdikt ne** — deník se v tu chvíli nezapisoval (viz
+   [výše](#deník-se-nezapisuje-journal_write_failed)), nebo jde o zprávu
+   přijatou před upgradem na etapu 2.
+
 ## Mail bez Message-ID
 
 Dedup funguje jen když mail má RFC `Message-ID`. Bez něj každý enqueue vytvoří
@@ -323,10 +374,9 @@ body-prefix)`.
 1. Ověř, že worker běží: `sudo shpd-mail status`.
 2. Ověř, že shpd endpoint odpovídá: `curl -I <api_url>/api/v1/_mail/incoming`.
 3. Zkontroluj, jestli worker neběží v retry loopu:
-   ```sql
-   SELECT ds_id, attempt_count, last_error, COUNT(*)
-   FROM queue WHERE state IN ('pending','in_flight')
-   GROUP BY ds_id, attempt_count ORDER BY attempt_count DESC;
+   ```bash
+   sudo shpd-mail queue list --state pending      # sloupec TRIES a poslední chyba
+   sudo shpd-mail queue show <id>                 # historie pokusů jedné zprávy
    ```
 4. Pokud je `attempt_count > 0` pro všechny → problém na shpd straně.
 5. Pokud je `attempt_count = 0` pro všechny a pending jen roste → worker

@@ -121,8 +121,10 @@ sudo systemctl enable --now shipard-mail-router.target shipard-mail-router-prune
 sudo systemctl enable --now shipard-mail-router-lookup-sync.timer
 ```
 
-`shipard-mail-router-prune.timer` jednou denně maže doručené zprávy
-starší než `queue.prune_delivered_days` (výchozí 7).
+`shipard-mail-router-prune.timer` jednou denně maže obsah doručených
+zpráv po `queue.prune_delivered_days` (výchozí 7) a metadata (řádky
+fronty, pokusy, verdikty policy) po `journal.retention_days` (výchozí 30);
+viz `docs/architecture.md` → Uchování.
 
 Po **prvním** startu existuje `/run/shipard-mail-router/` a teprve teď
 jde připojit bind mount (jen tenhle jeden, nikdy `mount -a`):
@@ -147,6 +149,7 @@ zprávy je zápis do zdroje dat.
 
 ```bash
 deploy/test-mail.sh firma-xyz@shipard.email      # potřebuje swaks
+sudo shpd-mail trace firma-xyz@shipard.email     # verdikt, doručení, id ve zdroji dat
 sudo shpd-mail stats
 sudo shpd-mail dlq
 ```
@@ -162,7 +165,9 @@ Sekvence (`shipard:docs/services.md` §4): čistý worktree a ne detached
 HEAD → `git fetch` a výpis příchozích commitů → `git pull --ff-only` →
 podmíněně: změna `deploy/packages.txt` → doinstalovat balíčky; změna
 `pyproject.toml` → `pip install` se závislostmi; změna `mail_router/` →
-`pip install --no-deps`; změna `deploy/systemd/` → unity a
+`pip install --no-deps`; při změně kódu migrace `queue.db`
+a `journal.db` (`admin schema-migrate`, jen přidává sloupce a tabulky —
+běžící stará verze dál funguje); změna `deploy/systemd/` → unity a
 `daemon-reload` → restart `shipard-mail-router.target` jen při změně
 kódu nebo unit (a jen když běží) → `status`. Commit jen do `docs/`
 služby nerestartuje. `--full` vynutí všechny kroky.
@@ -171,6 +176,10 @@ služby nerestartuje. `--full` vynutí všechny kroky.
 volba configu se v šabloně objeví, ale do existujícího configu ji musí
 dopsat správce (`config-check` hlásí jen neznámé klíče, chybějící
 volitelné mají default).
+
+Návrat na starší commit po migraci schématu: procesy databázi novější
+než kód odmítnou (`schema_too_new`) a `doctor` hlásí FAIL. Řešení je
+upgrade zpět na novější verzi; schéma se dolů nemigruje.
 
 ## 8. Převod instalace z `install.sh`
 
