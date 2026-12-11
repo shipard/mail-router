@@ -1,6 +1,8 @@
 # /etc/shipard-mail-router/config.yaml
 #
-# Copy this file to /etc/shipard-mail-router/config.yaml and adjust.
+# `shpd-mail install` copies this template to /etc/shipard-mail-router/
+# when the file does not exist yet (0640). Edit it, then check:
+#   sudo shpd-mail config-check
 
 policy_socket: /run/shipard-mail-router/policy.sock
 lmtp_socket:   /run/shipard-mail-router/lmtp.sock
@@ -15,6 +17,11 @@ worker:
   # Seconds to wait before the Nth attempt (index 0 = first retry delay).
   # Total attempts = max_attempts; after that the item moves to dead_letter.
   backoff: [0, 60, 300, 1800]
+
+queue:
+  # Delivered items older than this are deleted daily
+  # (shipard-mail-router-prune.timer).
+  prune_delivered_days: 7
 
 lookup_file:   /etc/shipard-mail-router/lookup.json
 lookup_reload: true

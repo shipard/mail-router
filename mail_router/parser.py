@@ -63,9 +63,7 @@ def _is_attachment(part: EmailMessage) -> bool:
         # Text is only an attachment if explicitly marked.
         return False
     # Non-text, non-attachment: exclude inline with Content-ID (embedded images).
-    if part.get("Content-ID"):
-        return False
-    return True
+    return not part.get("Content-ID")
 
 
 def _extract_body(msg: EmailMessage) -> tuple[str | None, str | None]:

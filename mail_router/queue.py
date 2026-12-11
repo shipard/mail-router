@@ -3,9 +3,9 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Iterable
 
 from .models import QueueItem
 
@@ -244,6 +244,37 @@ class Queue:
                 "SELECT state, COUNT(*) AS n FROM queue GROUP BY state"
             ).fetchall()
         return {row["state"]: row["n"] for row in rows}
+
+    def health(self, stale_after: int = 60) -> dict[str, object]:
+        """Read-only indicators for ``stats`` / ``status``.
+
+        ``oldest_pending_age`` — seconds since the oldest pending item was
+        received (None when nothing waits).
+
+        ``in_flight_stale`` — in_flight items that became due more than
+        ``stale_after`` seconds ago. The queue has no "picked up at" column,
+        so the due time (``next_attempt_at``, or ``received_at`` for the first
+        attempt) is used: an upper bound of the time spent in flight. A
+        delivery normally stays in flight for at most ``http_timeout``.
+        """
+        now = _utcnow()
+        with self._lock:
+            pending = self._conn.execute(
+                "SELECT MIN(received_at) AS t FROM queue WHERE state='pending'"
+            ).fetchone()
+            in_flight = self._conn.execute(
+                "SELECT received_at, next_attempt_at FROM queue WHERE state='in_flight'"
+            ).fetchall()
+        oldest = _parse_ts(pending["t"]) if pending else None
+        stale = 0
+        for row in in_flight:
+            due = _parse_ts(row["next_attempt_at"]) or _parse_ts(row["received_at"])
+            if due is not None and (now - due).total_seconds() > stale_after:
+                stale += 1
+        return {
+            "oldest_pending_age": int((now - oldest).total_seconds()) if oldest else None,
+            "in_flight_stale": stale,
+        }
 
     def list_dead_letters(self, limit: int = 50) -> list[QueueItem]:
         with self._lock:

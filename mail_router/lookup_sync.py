@@ -30,43 +30,12 @@ from pathlib import Path
 import httpx
 
 from .config import Config
+from .lookup import LookupInvalid, validate_lookup
 
 log = logging.getLogger("mail_router.lookup_sync")
 
 #: Written file mode — the sync runs as the same user as the daemons.
 _LOOKUP_FILE_MODE = 0o600
-
-
-class ValidationFailure(Exception):
-    """Fetched payload is not a usable lookup.json."""
-
-
-def validate_payload(payload: object) -> dict:
-    """Check the fetched document against LookupTable._load expectations.
-
-    Raises :class:`ValidationFailure` with a human-readable reason when the
-    payload would break (or silently corrupt) the live lookup. Returns the
-    payload as a dict on success.
-    """
-    if not isinstance(payload, dict):
-        raise ValidationFailure("top-level value is not an object")
-
-    hosts = payload.get("hosts")
-    if not isinstance(hosts, list) or not all(isinstance(h, str) and h.strip() for h in hosts):
-        raise ValidationFailure("'hosts' must be a list of non-empty strings")
-
-    data_sources = payload.get("data_sources")
-    if not isinstance(data_sources, dict):
-        raise ValidationFailure("'data_sources' must be an object")
-    for key, entry in data_sources.items():
-        if not isinstance(entry, dict):
-            raise ValidationFailure(f"data_sources[{key!r}] is not an object")
-        for field in ("api_url", "api_token"):
-            value = entry.get(field)
-            if not isinstance(value, str) or not value.strip():
-                raise ValidationFailure(f"data_sources[{key!r}].{field} must be a non-empty string")
-
-    return payload
 
 
 def _read_etag(etag_file: Path) -> str | None:
@@ -140,11 +109,11 @@ def sync_once(config: Config, *, client: httpx.Client | None = None) -> int:
         return 0
 
     try:
-        payload = validate_payload(json.loads(response.text))
+        payload = validate_lookup(json.loads(response.text))
     except json.JSONDecodeError as exc:
         log.warning("lookup_sync_failed", extra={"reason": "invalid_json", "err": str(exc)})
         return 0
-    except ValidationFailure as exc:
+    except LookupInvalid as exc:
         log.warning("lookup_sync_failed", extra={"reason": "invalid_payload", "err": str(exc)})
         return 0
 

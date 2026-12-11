@@ -53,7 +53,7 @@ echo "[4/8] pip install mail_router from $SCRIPT_DIR"
 
 echo "[5/8] install example configs (only if not present)"
 for f in config.example.yaml lookup.example.json; do
-    src="$SCRIPT_DIR/deploy/config/$f"
+    src="$SCRIPT_DIR/deploy/$f"
     dst_name="$(echo "$f" | sed 's/\.example//')"
     dst="$ETC_DIR/$dst_name"
     if [[ ! -f "$dst" ]]; then

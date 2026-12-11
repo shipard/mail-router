@@ -7,7 +7,6 @@ import respx
 from mail_router.client import ShpdClient
 from mail_router.models import DsConfig, ParsedEmail
 
-
 DS = DsConfig(ds_id="firma-xyz", api_url="https://shpd.example.com", api_token="tok")
 
 

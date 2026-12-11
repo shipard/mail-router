@@ -5,9 +5,68 @@ import logging
 import threading
 from pathlib import Path
 
+from .address import is_valid_ds_id
 from .models import DsConfig
 
 log = logging.getLogger(__name__)
+
+
+class LookupInvalid(Exception):
+    """The document is not a usable lookup.json. ``errors`` holds every problem."""
+
+    def __init__(self, errors: list[str]) -> None:
+        self.errors = errors
+        super().__init__("; ".join(errors))
+
+
+def lookup_problems(payload: object) -> tuple[list[str], list[str]]:
+    """Validate a parsed lookup.json document — the one implementation used by
+    :class:`LookupTable`, lookup-sync and ``config-check``.
+
+    Returns ``(errors, warnings)``. Errors would break (or silently corrupt)
+    the live lookup; warnings are working but suspicious content. Keys other
+    than ``hosts`` and ``data_sources`` (e.g. ``_comment``) are allowed.
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+    if not isinstance(payload, dict):
+        return ["top-level value is not an object"], warnings
+
+    hosts = payload.get("hosts")
+    if not isinstance(hosts, list) or not all(isinstance(h, str) and h.strip() for h in hosts):
+        errors.append("hosts: must be a list of non-empty strings")
+    elif not hosts:
+        warnings.append("hosts: empty — every recipient is rejected")
+
+    data_sources = payload.get("data_sources")
+    if not isinstance(data_sources, dict):
+        errors.append("data_sources: must be an object")
+        return errors, warnings
+    if not data_sources:
+        warnings.append("data_sources: empty — every recipient is rejected")
+    for key, entry in data_sources.items():
+        if not isinstance(entry, dict):
+            errors.append(f"data_sources.{key}: must be an object")
+            continue
+        for name in ("api_url", "api_token"):
+            value = entry.get(name)
+            if not isinstance(value, str) or not value.strip():
+                errors.append(f"data_sources.{key}.{name}: must be a non-empty string")
+        url = entry.get("api_url")
+        if isinstance(url, str) and url.strip() and not url.startswith(("https://", "http://")):
+            warnings.append(f"data_sources.{key}.api_url: not an http(s) URL")
+        if not is_valid_ds_id(key.lower()):
+            warnings.append(f"data_sources.{key}: not a valid data source id, unreachable")
+    return errors, warnings
+
+
+def validate_lookup(payload: object) -> dict:
+    """Return the payload when it is usable, raise :class:`LookupInvalid` otherwise."""
+    errors, _ = lookup_problems(payload)
+    if errors:
+        raise LookupInvalid(errors)
+    assert isinstance(payload, dict)
+    return payload
 
 
 class LookupTable:
@@ -57,9 +116,18 @@ class LookupTable:
             self._mtime = None
             return
 
-        hosts = frozenset(h.lower() for h in raw.get("hosts", []))
+        try:
+            validate_lookup(raw)
+        except LookupInvalid as exc:
+            # Same control flow as before validation existed: the error
+            # propagates (startup fails, policy answers DEFER_IF_PERMIT) and
+            # the next request retries the load. Never half-applied.
+            log.error("lookup_invalid", extra={"path": str(self._path), "errors": exc.errors})
+            raise
+
+        hosts = frozenset(h.lower() for h in raw["hosts"])
         data: dict[str, DsConfig] = {}
-        for key, entry in (raw.get("data_sources") or {}).items():
+        for key, entry in raw["data_sources"].items():
             data[key.lower()] = DsConfig(
                 ds_id=key.lower(),
                 api_url=entry["api_url"].rstrip("/"),

@@ -1,9 +1,27 @@
+"""config.yaml → dataclasses, with validation implemented once.
+
+The validation is called from three places (``shipard:docs/services.md`` §5):
+daemon start (:meth:`Config.load`), ``config-check`` and ``doctor``
+(both via :func:`check`). It collects *all* problems instead of stopping at
+the first one, each prefixed with the dotted key path (``worker.backoff``).
+Errors make the config unusable; warnings (unknown keys, suspicious but
+working values) never do.
+"""
+
 from __future__ import annotations
 
+import os
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import yaml
+
+DEFAULT_CONFIG_PATH = Path(os.environ.get("SHIPARD_MAIL_ROUTER_CONFIG",
+                                          "/etc/shipard-mail-router/config.yaml"))
+
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
 
 @dataclass
@@ -36,6 +54,12 @@ class LookupSyncConfig:
 
 
 @dataclass
+class QueueConfig:
+    #: Delivered items older than this are deleted by the daily prune timer.
+    prune_delivered_days: int = 7
+
+
+@dataclass
 class Config:
     policy_socket: Path
     lmtp_socket: Path
@@ -44,43 +68,230 @@ class Config:
     lookup_reload: bool = True
     worker: WorkerConfig = field(default_factory=WorkerConfig)
     alerts: AlertsConfig = field(default_factory=AlertsConfig)
+    queue: QueueConfig = field(default_factory=QueueConfig)
     lookup_sync: LookupSyncConfig | None = None
     log_level: str = "INFO"
 
     @classmethod
     def load(cls, path: str | Path) -> Config:
-        raw = yaml.safe_load(Path(path).read_text())
-        worker_raw = raw.get("worker", {}) or {}
-        alerts_raw = raw.get("alerts", {}) or {}
-        # Optional section: absent -> None, lookup-sync refuses to run.
-        # Other processes ignore it entirely.
-        lookup_sync_raw = raw.get("lookup_sync") or None
-        return cls(
-            policy_socket=Path(raw["policy_socket"]),
-            lmtp_socket=Path(raw["lmtp_socket"]),
-            queue_db=Path(raw["queue_db"]),
-            lookup_file=Path(raw["lookup_file"]),
-            lookup_reload=bool(raw.get("lookup_reload", True)),
-            worker=WorkerConfig(
-                poll_interval=float(worker_raw.get("poll_interval", 5)),
-                batch_size=int(worker_raw.get("batch_size", 10)),
-                max_attempts=int(worker_raw.get("max_attempts", 4)),
-                http_timeout=float(worker_raw.get("http_timeout", 30)),
-                backoff=list(worker_raw.get("backoff", [0, 60, 300, 1800])),
+        """Load and validate; raises :class:`ConfigError` listing every error."""
+        report = check(path)
+        if report.config is None:
+            raise ConfigError(str(path), report.errors)
+        return report.config
+
+
+class ConfigError(Exception):
+    """The config file is unusable. ``errors`` holds one line per problem."""
+
+    def __init__(self, path: str, errors: list[str]) -> None:
+        self.path = path
+        self.errors = errors
+        super().__init__(f"{path}: " + "; ".join(errors))
+
+
+@dataclass
+class ConfigReport:
+    path: str
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    config: Config | None = None
+
+
+# ---------------------------------------------------------------------------
+# Validation
+# ---------------------------------------------------------------------------
+
+
+def _is_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_number(v: Any) -> bool:
+    return isinstance(v, int | float) and not isinstance(v, bool)
+
+
+def _is_nonempty_str(v: Any) -> bool:
+    return isinstance(v, str) and bool(v.strip())
+
+
+@dataclass
+class _Key:
+    check: Callable[[Any], bool]
+    expected: str
+    required: bool = False
+
+
+def _int(minimum: int, maximum: int | None = None) -> _Key:
+    def check(v: Any) -> bool:
+        return _is_int(v) and v >= minimum and (maximum is None or v <= maximum)
+
+    rng = f">= {minimum}" if maximum is None else f"{minimum}..{maximum}"
+    return _Key(check, f"integer {rng}")
+
+
+def _positive_number() -> _Key:
+    return _Key(lambda v: _is_number(v) and v > 0, "number > 0")
+
+
+def _str(required: bool = False) -> _Key:
+    return _Key(_is_nonempty_str, "non-empty string", required)
+
+
+def _bool() -> _Key:
+    return _Key(lambda v: isinstance(v, bool), "true or false")
+
+
+TOP_LEVEL: dict[str, _Key] = {
+    "policy_socket": _str(required=True),
+    "lmtp_socket": _str(required=True),
+    "queue_db": _str(required=True),
+    "lookup_file": _str(required=True),
+    "lookup_reload": _bool(),
+    "log_level": _Key(
+        lambda v: isinstance(v, str) and v.upper() in LOG_LEVELS,
+        "one of " + ", ".join(LOG_LEVELS),
+    ),
+}
+
+SECTIONS: dict[str, dict[str, _Key]] = {
+    "worker": {
+        "poll_interval": _positive_number(),
+        "batch_size": _int(1),
+        "max_attempts": _int(1),
+        "http_timeout": _positive_number(),
+        "backoff": _Key(
+            lambda v: isinstance(v, list) and bool(v) and all(_is_int(x) and x >= 0 for x in v),
+            "non-empty list of integers >= 0",
+        ),
+    },
+    "alerts": {
+        "enabled": _bool(),
+        "smtp_host": _str(),
+        "smtp_port": _int(1, 65535),
+        "from_address": _str(),
+        "to_addresses": _Key(
+            lambda v: isinstance(v, list) and all(_is_nonempty_str(x) for x in v),
+            "list of e-mail addresses",
+        ),
+        "throttle": _int(0),
+        "queue_size_threshold": _int(0),
+    },
+    "queue": {
+        "prune_delivered_days": _int(1),
+    },
+    "lookup_sync": {
+        "url": _Key(
+            lambda v: isinstance(v, str) and v.startswith(("https://", "http://")),
+            "http(s) URL",
+            required=True,
+        ),
+        "api_key": _str(required=True),
+        "timeout": _positive_number(),
+    },
+}
+
+
+def _check_keys(
+    raw: dict[str, Any], spec: dict[str, _Key], prefix: str, report: ConfigReport,
+    *, extra_allowed: set[str] = frozenset(),
+) -> None:
+    for name, key in spec.items():
+        path = prefix + name
+        if name not in raw or raw[name] is None:
+            if key.required:
+                report.errors.append(f"{path}: required key is missing")
+            continue
+        if not key.check(raw[name]):
+            report.errors.append(f"{path}: expected {key.expected}, got {raw[name]!r}")
+    for name in raw:
+        if name not in spec and name not in extra_allowed:
+            report.warnings.append(f"{prefix}{name}: unknown key (ignored)")
+
+
+def validate(raw: Any, report: ConfigReport) -> None:
+    """Fill ``report.errors`` / ``report.warnings`` for a parsed YAML document."""
+    if not isinstance(raw, dict):
+        report.errors.append("top-level value must be a mapping")
+        return
+    _check_keys(raw, TOP_LEVEL, "", report, extra_allowed=set(SECTIONS))
+    for section, spec in SECTIONS.items():
+        value = raw.get(section)
+        if value is None:
+            continue  # absent or empty section -> defaults (lookup_sync -> disabled)
+        if not isinstance(value, dict):
+            report.errors.append(f"{section}: expected a mapping, got {value!r}")
+            continue
+        _check_keys(value, spec, section + ".", report)
+
+    alerts = raw.get("alerts")
+    if (
+        isinstance(alerts, dict)
+        and alerts.get("enabled", True) is True
+        and not alerts.get("to_addresses")
+    ):
+        report.warnings.append("alerts.to_addresses: alerts are enabled but nobody receives them")
+
+
+def _build(raw: dict[str, Any]) -> Config:
+    """Construct dataclasses from an already validated document."""
+    worker_raw = raw.get("worker") or {}
+    alerts_raw = raw.get("alerts") or {}
+    queue_raw = raw.get("queue") or {}
+    # Optional section: absent -> None, lookup-sync refuses to run.
+    # Other processes ignore it entirely.
+    sync_raw = raw.get("lookup_sync") or None
+    w, a = WorkerConfig(), AlertsConfig()
+    return Config(
+        policy_socket=Path(raw["policy_socket"]),
+        lmtp_socket=Path(raw["lmtp_socket"]),
+        queue_db=Path(raw["queue_db"]),
+        lookup_file=Path(raw["lookup_file"]),
+        lookup_reload=raw.get("lookup_reload", True),
+        worker=WorkerConfig(
+            poll_interval=float(worker_raw.get("poll_interval", w.poll_interval)),
+            batch_size=worker_raw.get("batch_size", w.batch_size),
+            max_attempts=worker_raw.get("max_attempts", w.max_attempts),
+            http_timeout=float(worker_raw.get("http_timeout", w.http_timeout)),
+            backoff=list(worker_raw.get("backoff", w.backoff)),
+        ),
+        alerts=AlertsConfig(
+            enabled=alerts_raw.get("enabled", a.enabled),
+            smtp_host=alerts_raw.get("smtp_host", a.smtp_host),
+            smtp_port=alerts_raw.get("smtp_port", a.smtp_port),
+            from_address=alerts_raw.get("from_address", a.from_address),
+            to_addresses=list(alerts_raw.get("to_addresses") or []),
+            throttle=alerts_raw.get("throttle", a.throttle),
+            queue_size_threshold=alerts_raw.get("queue_size_threshold", a.queue_size_threshold),
+        ),
+        queue=QueueConfig(
+            prune_delivered_days=queue_raw.get(
+                "prune_delivered_days", QueueConfig.prune_delivered_days
             ),
-            alerts=AlertsConfig(
-                enabled=bool(alerts_raw.get("enabled", True)),
-                smtp_host=str(alerts_raw.get("smtp_host", "localhost")),
-                smtp_port=int(alerts_raw.get("smtp_port", 25)),
-                from_address=str(alerts_raw.get("from_address", "mail-router@localhost")),
-                to_addresses=list(alerts_raw.get("to_addresses", [])),
-                throttle=int(alerts_raw.get("throttle", 1800)),
-                queue_size_threshold=int(alerts_raw.get("queue_size_threshold", 100)),
-            ),
-            lookup_sync=LookupSyncConfig(
-                url=str(lookup_sync_raw["url"]),
-                api_key=str(lookup_sync_raw["api_key"]),
-                timeout=float(lookup_sync_raw.get("timeout", 10)),
-            ) if lookup_sync_raw is not None else None,
-            log_level=str(raw.get("log_level", "INFO")).upper(),
-        )
+        ),
+        lookup_sync=LookupSyncConfig(
+            url=sync_raw["url"],
+            api_key=sync_raw["api_key"],
+            timeout=float(sync_raw.get("timeout", 10)),
+        ) if sync_raw is not None else None,
+        log_level=str(raw.get("log_level", "INFO")).upper(),
+    )
+
+
+def check(path: str | Path) -> ConfigReport:
+    """Read, parse and validate the config file. Never raises for bad input."""
+    report = ConfigReport(path=str(path))
+    try:
+        text = Path(path).read_text()
+    except OSError as exc:
+        report.errors.append(f"cannot read file: {exc.strerror or exc}")
+        return report
+    try:
+        raw = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        report.errors.append(f"invalid YAML: {exc}")
+        return report
+    validate(raw, report)
+    if not report.errors:
+        report.config = _build(raw)
+    return report

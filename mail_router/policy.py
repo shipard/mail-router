@@ -87,16 +87,22 @@ class PolicyServer:
                 await writer.wait_closed()
 
     def _evaluate(self, attrs: dict[str, str]) -> str:
-        recipient = attrs.get("recipient", "").strip()
-        if not recipient:
-            return "REJECT 550 5.1.1 Empty recipient"
-        parsed = parse_recipient(recipient, self._lookup.allowed_domains)
-        if parsed is None:
-            return "REJECT 550 5.1.1 Unknown recipient"
-        ds = self._lookup.resolve(parsed.ds_id)
-        if ds is None:
-            return "REJECT 550 5.1.1 Unknown recipient"
-        return "OK"
+        return evaluate_recipient(attrs.get("recipient", ""), self._lookup)
+
+
+def evaluate_recipient(recipient: str, lookup: LookupTable) -> str:
+    """The policy verdict for one RCPT TO — shared by the server and
+    ``shipard-mail-router-admin lookup show`` so both always agree."""
+    recipient = recipient.strip()
+    if not recipient:
+        return "REJECT 550 5.1.1 Empty recipient"
+    parsed = parse_recipient(recipient, lookup.allowed_domains)
+    if parsed is None:
+        return "REJECT 550 5.1.1 Unknown recipient"
+    ds = lookup.resolve(parsed.ds_id)
+    if ds is None:
+        return "REJECT 550 5.1.1 Unknown recipient"
+    return "OK"
 
 
 async def _read_request(reader: asyncio.StreamReader) -> dict[str, str] | None:

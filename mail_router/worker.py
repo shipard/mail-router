@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from datetime import UTC, datetime, timedelta
 
@@ -45,10 +46,8 @@ class Worker:
             log.info("requeued_in_flight", extra={"count": requeued})
         while not self._stop.is_set():
             await self.tick()
-            try:
+            with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._stop.wait(), timeout=self._config.poll_interval)
-            except asyncio.TimeoutError:
-                pass
 
     async def tick(self) -> None:
         """One poll cycle — public so tests can drive it deterministically."""
