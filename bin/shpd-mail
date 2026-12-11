@@ -408,7 +408,8 @@ cmd_upgrade() {
     echo
     echo "Upgraded $old → $new ($count commits)"
     echo
-    cmd_status
+    # The upgrade itself succeeded; a status problem is reported, not fatal.
+    cmd_status || true
 }
 
 unit_state() {
@@ -436,7 +437,11 @@ cmd_status() {
     local last result
     last="$(systemctl show -p ExecMainExitTimestamp --value shipard-mail-router-lookup-sync.service 2>/dev/null || true)"
     result="$(systemctl show -p Result --value shipard-mail-router-lookup-sync.service 2>/dev/null || true)"
-    echo "  lookup-sync last run: ${last:-never} (${result:-n/a})"
+    if [[ -z "$last" || "$last" == "n/a" ]]; then
+        echo "  lookup-sync last run: never"
+    else
+        echo "  lookup-sync last run: $last (${result:-n/a})"
+    fi
 
     echo
     if ! have_venv; then
