@@ -34,6 +34,7 @@ def setup(tmp_path: Path) -> Path:
         "policy_socket": str(tmp_path / "policy.sock"),
         "lmtp_socket": str(tmp_path / "lmtp.sock"),
         "queue_db": str(tmp_path / "queue.db"),
+        "journal": {"db": str(tmp_path / "journal.db")},
         "lookup_file": str(lookup),
         "alerts": {"enabled": False},
     }))

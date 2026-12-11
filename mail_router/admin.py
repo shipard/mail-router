@@ -23,6 +23,7 @@ import httpx
 from . import __version__
 from .address import parse_recipient
 from .config import DEFAULT_CONFIG_PATH, Config, ConfigError, check
+from .journal import Journal
 from .logging_setup import configure as configure_logging
 from .lookup import LookupTable, lookup_problems
 from .policy import evaluate
@@ -281,17 +282,35 @@ def cmd_list_dlq(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_prune_delivered(args: argparse.Namespace) -> int:
+def cmd_prune(args: argparse.Namespace) -> int:
+    """Daily clean-up (#208 U8): content after queue.prune_delivered_days,
+    metadata (queue rows, attempts, verdicts) after journal.retention_days."""
     config = _load(args.config)
     configure_logging(config.log_level)
-    days = args.days if args.days is not None else config.queue.prune_delivered_days
+    content_days = args.days if args.days is not None else config.queue.prune_delivered_days
+    retention_days = (args.retention_days if args.retention_days is not None
+                      else config.journal.retention_days)
     queue = Queue(config.queue_db)
     try:
-        n = queue.prune_delivered(days)
+        counts = queue.prune(content_days=content_days, retention_days=retention_days)
     finally:
         queue.close()
-    log.info("queue_pruned", extra={"deleted": n, "days": days})
-    print(f"pruned {n} delivered items older than {days} days")
+    journal = Journal(config.journal.db)
+    try:
+        counts["verdicts_deleted"] = journal.prune(retention_days)
+    finally:
+        journal.close()
+    log.info("queue_pruned", extra={
+        **counts, "deleted": counts["rows_deleted"],
+        "content_days": content_days, "retention_days": retention_days,
+    })
+    print(f"content erased   {counts['content_pruned']:>6}  "
+          f"(delivered more than {content_days} days ago)")
+    print(f"rows deleted     {counts['rows_deleted']:>6}  "
+          f"(delivered more than {retention_days} days ago)")
+    print(f"attempts deleted {counts['attempts_deleted']:>6}")
+    print(f"verdicts deleted {counts['verdicts_deleted']:>6}  "
+          f"(older than {retention_days} days)")
     return 0
 
 
@@ -333,10 +352,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=50)
     p.set_defaults(func=cmd_list_dlq)
 
-    p = sub.add_parser("prune-delivered", help="delete delivered items older than N days")
+    p = sub.add_parser("prune", aliases=["prune-delivered"],
+                       help="erase old content, delete old metadata (daily timer)")
     p.add_argument("--days", type=int, default=None,
-                   help="default: queue.prune_delivered_days from config (7)")
-    p.set_defaults(func=cmd_prune_delivered)
+                   help="content: default queue.prune_delivered_days from config (7)")
+    p.add_argument("--retention-days", type=int, default=None,
+                   help="metadata: default journal.retention_days from config (30)")
+    p.set_defaults(func=cmd_prune)
     return parser
 
 

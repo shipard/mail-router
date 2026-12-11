@@ -1,12 +1,13 @@
 [Unit]
-Description=Shipard mail-router — prune delivered queue items (oneshot)
+Description=Shipard mail-router — prune old content and metadata (oneshot)
 
 [Service]
 Type=oneshot
 User=shipard-mail-router
 Group=shipard-mail-router
-# Days come from queue.prune_delivered_days in config.yaml (default 7).
-ExecStart=/opt/shipard-mail-router/venv/bin/shipard-mail-router-admin prune-delivered
+# Content: queue.prune_delivered_days (default 7); metadata (queue rows,
+# attempts, policy verdicts): journal.retention_days (default 30).
+ExecStart=/opt/shipard-mail-router/venv/bin/shipard-mail-router-admin prune
 StandardOutput=journal
 StandardError=journal
 

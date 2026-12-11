@@ -106,16 +106,49 @@ def test_stats(queue: Queue):
     assert stats.get("pending") == 2
 
 
-def test_prune_delivered(queue: Queue):
-    item_id = _enq(queue)
+def _set(queue: Queue, item_id: int, **cols: str) -> None:
+    sets = ", ".join(f"{k}=?" for k in cols)
+    queue._conn.execute(f"UPDATE queue SET {sets} WHERE id=?", (*cols.values(), item_id))
+
+
+def _days_ago(days: int) -> str:
+    return (datetime.now(UTC) - timedelta(days=days)).replace(
+        tzinfo=None, microsecond=0).isoformat(sep=" ")
+
+
+def test_prune_content_then_metadata(queue: Queue):
+    fresh, old, ancient, dead, waiting = (_enq(queue, k) for k in "abcde")
     queue.dequeue_batch(10)
-    queue.mark_delivered(item_id, "MSG")
-    # Prune with days=0 should catch anything older than "now" — but delivered_at
-    # is exactly now. Accept 0 prunes; bump by going 1 day into the future.
-    import time as _time
-    _time.sleep(0.01)
-    n = queue.prune_delivered(days=-1)  # everything delivered before (now+1day)
-    assert n >= 1
+    attempt = Attempt(started_at=datetime.now(UTC), finished_at=datetime.now(UTC),
+                      outcome="delivered", status_code=201)
+    for item_id in (fresh, old, ancient):
+        queue.mark_delivered(item_id, "M", attempt=attempt)
+    queue.mark_dead_letter(dead, "HTTP 401", attempt=Attempt(
+        started_at=datetime.now(UTC), finished_at=datetime.now(UTC),
+        outcome="dead_letter", status_code=401))
+    queue.requeue_in_flight()  # `waiting` back to pending
+    _set(queue, old, delivered_at=_days_ago(10))
+    _set(queue, ancient, delivered_at=_days_ago(40))
+    _set(queue, dead, received_at=_days_ago(90))
+    _set(queue, waiting, received_at=_days_ago(90))
+
+    counts = queue.prune(content_days=7, retention_days=30)
+    assert counts == {"content_pruned": 2, "rows_deleted": 1, "attempts_deleted": 1}
+
+    assert queue.get(fresh).raw_eml != b"" and queue.get(fresh).content_pruned_at is None
+    kept = queue.get(old)
+    assert (kept.raw_eml, kept.state, kept.delivered_message_id) == (b"", "delivered", "M")
+    assert kept.content_pruned_at is not None
+    assert queue.attempts(old) != []
+    assert queue.get(ancient) is None
+    # Dead letter and pending keep everything, however old.
+    assert queue.get(dead).raw_eml == b"From: x\r\n\r\nbody"
+    assert queue.attempts(dead) != []
+    assert queue.get(waiting).state == "pending"
+
+    # Second run: nothing left to do.
+    assert queue.prune(content_days=7, retention_days=30) == {
+        "content_pruned": 0, "rows_deleted": 0, "attempts_deleted": 0}
 
 
 # ---------------------------------------------------------------------------

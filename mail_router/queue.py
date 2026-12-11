@@ -389,14 +389,42 @@ class Queue:
             ).fetchall()
         return [_row_to_item(r) for r in rows]
 
-    def prune_delivered(self, days: int) -> int:
-        cutoff = _utcnow() - timedelta(days=days)
-        with self._lock:
-            cur = self._conn.execute(
+    def prune(self, *, content_days: int, retention_days: int,
+              now: datetime | None = None) -> dict[str, int]:
+        """Daily clean-up (#208 U8), two levels:
+
+        * content: delivered more than ``content_days`` ago → ``raw_eml``
+          emptied, ``content_pruned_at`` set; the row stays;
+        * metadata: delivered more than ``retention_days`` ago → row deleted,
+          its attempts with it (``ON DELETE CASCADE``).
+
+        ``pending``, ``in_flight`` and ``dead_letter`` rows are never touched:
+        a dead letter keeps content and history until the administrator
+        resolves it (``queue retry`` / ``queue drop``).
+        """
+        now = now or _utcnow()
+        content_cutoff = _ts(now - timedelta(days=content_days))
+        retention_cutoff = _ts(now - timedelta(days=retention_days))
+        with self._transaction() as conn:
+            content = conn.execute(
+                """
+                UPDATE queue SET raw_eml=X'', content_pruned_at=?
+                WHERE state='delivered' AND delivered_at < ? AND content_pruned_at IS NULL
+                """,
+                (_ts(now), content_cutoff),
+            ).rowcount or 0
+            attempts = conn.execute(
+                """
+                SELECT COUNT(*) FROM attempts WHERE queue_id IN
+                    (SELECT id FROM queue WHERE state='delivered' AND delivered_at < ?)
+                """,
+                (retention_cutoff,),
+            ).fetchone()[0]
+            rows = conn.execute(
                 "DELETE FROM queue WHERE state='delivered' AND delivered_at < ?",
-                (cutoff.isoformat(sep=" "),),
-            )
-            return cur.rowcount or 0
+                (retention_cutoff,),
+            ).rowcount or 0
+        return {"content_pruned": content, "rows_deleted": rows, "attempts_deleted": attempts}
 
     def get(self, item_id: int) -> QueueItem | None:
         with self._lock:
