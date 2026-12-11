@@ -1,6 +1,34 @@
 # Report stavu a denních počtů do hostingu (#208 etapa 3)
 
-**Stav:** naplánováno — #208 D9–D14; nejdřív `shipard:tasks/hosting-mail-router-report.md`
+**Stav:** hotovo — 2026-12-11, #208 D9–D14, ověřeno E2E proti hostingu vývojového serveru
+
+> **Výsledek (2026-12-11).** Report, `report_counts()`, stavový soubor
+> lookup-sync, `revision`, unity a verby `shpd-mail` jsou hotové, verze
+> 0.3.0. Testovací server dosáhne na hosting vývojového serveru přímo,
+> `curl` nebyl potřeba. E2E: 200 s `accepted.dataSources` 1 a
+> `unknownKeys` 1 (jeden ze dvou klíčů DS hosting nezná), klíč není
+> v journalu, zastavený worker → nový nález `router_service_down`, po
+> startu vyřešený; zastavený timer reportu → po 16 min nový nález
+> `router_silent`, po dalším reportu vyřešený. Zkušební zpráva (`deploy/test-mail.sh`,
+> lokálně bez policy) zvedla `delivered`, `accepted` ne. Detail DS a tab
+> Stav v UI hostingu jsem neotevřel, zápis potvrdila odpověď endpointu
+> a nálezy `alerts-run`. Ruční zestárnutí `last_report_at` neproběhlo
+> (bez přístupu k databázi hostingu), místo něj zastavený timer na 16 min.
+> `report --print` na testovacím serveru: žádná adresa, Message-ID ani
+> klíč z odmítnuté adresy.
+>
+> Odchylky od zadání:
+> - Unit reportu má `ReadWritePaths` na `/var/lib`, ne jen čtení: SQLite
+>   ve WAL zapisuje `-shm` i při čtení a `Stores` může migrovat (U12).
+> - Retence pod 7 dní je chyba jen se sekcí `report:`.
+> - Ostatní 4xx (400, 403) jsou jako 401/422 chyba s exit 1.
+> - Hosting odpověď obaluje do `{"success": true, "data": {…}}`
+>   (`Response::success`), kontrakt §5.3a ukazuje jen vnitřek. Klient
+>   bere `data`, když tam je.
+> - **První `upgrade` na 0.3.0 `revision` nezapíše**: běží stará verze
+>   skriptu načtená před `git pull`. Zapíše ji až druhý běh („Already up
+>   to date“), do té doby `status` bere commit z gitu
+>   (`deploy/README.md` → Upgrade).
 
 > PRD pro jednu Claude Code session. Design issue
 > [#208](https://github.com/shipard/shipard/issues/208) v hlavním repu,
@@ -155,7 +183,7 @@ hostingu, změna kontraktu §5.3a.
 
 ## Hotovo když
 
-- [ ] `pytest`, `ruff check` a `shellcheck bin/shpd-mail` zelené. Nové
+- [x] `pytest`, `ruff check` a `shellcheck bin/shpd-mail` zelené. Nové
       testy:
       - `report_counts()`: odmítnutí `unknown_data_source` nenese klíč
         DS, nuly se neposílají, okno 7 dní UTC, dead letter doručený
@@ -165,9 +193,9 @@ hostingu, změna kontraktu §5.3a.
         → exit 0; 401 a 422 → exit 1; klíč není v logu;
       - stavový soubor lookup-sync při 200 i 304 a selhání jeho zápisu;
       - `config-check` sekce `report` a retence pod 7 dní.
-- [ ] `report --print` na testovacím serveru (viz `CLAUDE.local.md`)
+- [x] `report --print` na testovacím serveru (viz `CLAUDE.local.md`)
       neukáže žádnou adresu, Message-ID ani klíč DS mimo lookup.
-- [ ] E2E proti hosting DS vývojového serveru (třída `free`,
+- [x] E2E proti hosting DS vývojového serveru (třída `free`,
       `install.hosting`):
       - klíč routeru přes `hosting-router-key`, drž ho jen v konfiguraci
         routeru, ne ve výstupu;
@@ -180,9 +208,9 @@ hostingu, změna kontraktu §5.3a.
       Když testovací server na hosting vývojového serveru nedosáhne,
       pošli report z `report --print` na hosting `curl`em z vývojového
       serveru a ve výsledku napiš, co z E2E proběhlo a co ne.
-- [ ] `shpd-mail upgrade` existující instalace zapíše `revision`, timer
+- [x] `shpd-mail upgrade` existující instalace zapíše `revision`, timer
       reportu se objeví v `status` a `doctor`.
-- [ ] Commity česky s prefixem typu a oblasti a `#208`. **Push jen na
+- [x] Commity česky s prefixem typu a oblasti a `#208`. **Push jen na
       pokyn.**
-- [ ] Hlavička `**Stav:**` tohoto tasku a `python3 scripts/tasks-index.py`
+- [x] Hlavička `**Stav:**` tohoto tasku a `python3 scripts/tasks-index.py`
       ve stejném commitu jako poslední kód.

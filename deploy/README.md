@@ -93,6 +93,14 @@ pošta se neztrácí. Ruční editace `lookup.json` zůstává možná, další
 
 Postup napojení na hosting: `shipard:docs/operations/mail-router.md`.
 
+### Report do hostingu
+
+Sekce `report:` v `config.yaml` (url, api_key — klíč routeru, typicky
+tentýž jako v `lookup_sync`) + timer `shipard-mail-router-report.timer`
+(à 5 min): router hostingu posílá stav a denní počty za 7 dní, bez
+adres. Výpadek hostingu příjmu ani doručování nevadí. Zapnutí, obsah
+reportu a chyby: `docs/operations.md` → Report do hostingu.
+
 ## 4. Postfix
 
 Postfix běží chrootovaně pod `/var/spool/postfix/` a bez pomoci **nevidí**
@@ -119,6 +127,9 @@ sudo systemctl enable --now shipard-mail-router.target shipard-mail-router-prune
 
 # volitelně — synchronizace lookup.json z hostingu (sekce lookup_sync):
 sudo systemctl enable --now shipard-mail-router-lookup-sync.timer
+
+# volitelně — report stavu a počtů do hostingu (sekce report):
+sudo systemctl enable --now shipard-mail-router-report.timer
 ```
 
 `shipard-mail-router-prune.timer` jednou denně maže obsah doručených
@@ -169,8 +180,16 @@ podmíněně: změna `deploy/packages.txt` → doinstalovat balíčky; změna
 a `journal.db` (`admin schema-migrate`, jen přidává sloupce a tabulky —
 běžící stará verze dál funguje); změna `deploy/systemd/` → unity a
 `daemon-reload` → restart `shipard-mail-router.target` jen při změně
-kódu nebo unit (a jen když běží) → `status`. Commit jen do `docs/`
-služby nerestartuje. `--full` vynutí všechny kroky.
+kódu nebo unit (a jen když běží) → zápis commitu do
+`/opt/shipard-mail-router/revision` → `status`. Commit jen do `docs/`
+služby nerestartuje. `--full` vynutí všechny kroky. `revision` zapíše
+i `upgrade` bez nových commitů („Already up to date“).
+
+**Upgrade na 0.3.0 (report do hostingu):** `upgrade` běží se starou
+verzí skriptu, kterou bash načetl před `git pull`. První upgrade proto
+ještě `revision` nezapíše a ve výpisu `status` chybí timer reportu.
+Spusť `sudo shpd-mail upgrade` ještě jednou — skončí „Already up to
+date“ a `revision` zapíše. Do té doby `status` bere commit z gitu.
 
 `upgrade` nesahá na mounty ani na `/etc/shipard-mail-router/`. Nová
 volba configu se v šabloně objeví, ale do existujícího configu ji musí

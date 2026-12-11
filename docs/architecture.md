@@ -65,6 +65,51 @@ přes `Wants=` (ne `Requires=`) a služby jsou `PartOf=` targetu. Stop
 a restart targetu tak ovládají všechny tři, ale ruční zastavení workeru
 nezastaví target ani příjem (`docs/operations.md` → Zastavení jedné služby).
 
+## Oneshoty z timerů
+
+Vedle tří služeb běží krátké oneshoty ze systemd timerů. Se službami
+mluví jen přes soubory a databáze, nikdy přímo:
+
+| Oneshot | Timer | Co dělá |
+|---|---|---|
+| `lookup-sync` | à 2 min, volitelný | `GET /_hosting/mail/lookup` → validace → atomický zápis `lookup.json` (D4) |
+| `prune` | denně | úklid obsahu a metadat podle uchování (U8) |
+| `report` | à 5 min, volitelný | stav a denní počty → `POST /_hosting/mail/report` (#208 D9–D14) |
+
+### Report do hostingu (#208 D9–D14)
+
+Kontrakt `shipard:docs/hosting.md` §5.3a. Směr zůstává push od routeru,
+hosting router nikdy nevolá. Tok dat:
+
+```
+queue.db, journal.db ──→ stats.report_counts() ─┐  (dny UTC, 7 dní)
+queue.db ───────────────→ status.queue_summary() ├→ report.build() → POST /_hosting/mail/report
+lookup.json, lookup-sync.json → status ──────────┤   klíč routeru shpd_hk_
+systemctl is-active, /opt/…/revision ────────────┘
+```
+
+- **Počty jen na jednom místě.** `stats.report_counts()` a
+  `daily_counts()` (`shpd-mail stats`) stojí na stejných dvou dotazech.
+  Report posílá po DS jen `accepted`, `delivered` a `deadLetter`;
+  odmítnutí jen po dni, verdiktu a důvodu. U `unknown_data_source` je
+  klíč DS cizí řetězec z adresy, a ten router neopustí (D3, D11).
+- **Čas posledního úspěšného lookup-sync (U25).** Mtime `lookup.json` se
+  mění jen se změnou obsahu, takže neříká, jestli hosting ještě odpovídá.
+  Proto lookup-sync po každém 200 i 304 zapíše
+  `/var/lib/shipard-mail-router/lookup-sync.json` (`{"lastOkAt": …}`).
+  Selhání zápisu je varování, ne chyba synchronizace.
+- **Commit instalace (U26).** Služba git nad checkoutem spustit nemusí,
+  proto `install` a `upgrade` při každém běhu zapíší
+  `/opt/shipard-mail-router/revision` (root, 0644). Report z něj bere
+  `router.revision`, `status` taky, git je jen záloha.
+- **Databáze** otevírá report jako admin verby (`status.Stores`), takže
+  případnou migraci udělá stejně jako kterýkoli proces. Proto má unit
+  `ReadWritePaths=/var/lib/shipard-mail-router`; SQLite ve WAL navíc
+  i při čtení zapisuje do `-shm`.
+- **Výpadek hostingu** příjem ani doručování neovlivní: síťová chyba, 5xx
+  a 404 jsou varování s exit 0, odmítnutí (401, 413, 422) chyba s exit 1,
+  aby ji ukázal `status` a `doctor`.
+
 ## Adresová logika
 
 Formát: `<ds-id>[{+|--}mailbox]@<domain>`
@@ -244,8 +289,11 @@ operace volá přes `venv/bin/shipard-mail-router-admin`
   `LookupTable`, lookup-sync i `config-check`.
 - **Verdikt policy** počítá `mail_router.policy.evaluate()` (verdikt
   a důvod) — stejná funkce pro policy server i `shpd-mail lookup show`.
-- **Denní počty** po zdrojích dat počítá `mail_router.stats.daily_counts()`
-  — `shpd-mail stats --by-ds` teď, telemetrie do hostingu v etapě 3.
+- **Denní počty** po zdrojích dat počítá `mail_router.stats` —
+  `daily_counts()` pro `shpd-mail stats --by-ds`, `report_counts()` pro
+  report do hostingu; oba nad stejnými dotazy.
+- **Stav fronty a lookupu** (`mail_router.status`) sdílí `status`,
+  `config-check` a report do hostingu.
 - **Instalace** je needitovatelná (`pip install <src>`): běžící procesy
   nikdy nevidí pracovní strom uprostřed `git pull`. `upgrade` podle diffu
   rozhodne, co přeinstalovat a jestli restartovat.

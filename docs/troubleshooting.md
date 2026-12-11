@@ -329,6 +329,47 @@ sudo shpd-mail doctor        # řádek „lookup-sync URL: HTTP …“ (jen GET,
 - `lookup_sync_unchanged` a DS pořád chybí — DS na hostingu nemá vyplněný
   mail token nebo není `active`; zkontroluj řádek DS v evidenci hostingu.
 
+## Hosting hlásí „router mlčí“ (`router_silent`)
+
+**Symptom:** v hostingu nález `hosting.core.router_silent` — poslední
+report routeru je starší než 15 minut. Jiné nálezy routeru (`router_service_down`,
+`router_dead_letter`, …) hodnotí poslední doručený snímek, takže můžou
+být zastaralé.
+
+**Diagnostika na routeru:**
+
+```bash
+sudo shpd-mail status        # řádek report.timer a „report last run: … (výsledek)“
+sudo shpd-mail report        # jeden běh teď + výpis z journalu
+sudo shpd-mail doctor        # report: timer zapnutý, poslední běh OK
+```
+
+**Příčiny:**
+
+- `Report to hosting: off` ve `status` — chybí sekce `report:` v
+  `config.yaml`; [zapnutí](operations.md#report-do-hostingu).
+- timer `inactive` / `disabled` — `sudo systemctl enable --now
+  shipard-mail-router-report.timer` (`install` ani `upgrade` ho nezapínají).
+- `report_rejected` s `status: 401` — klíč routeru je špatný nebo
+  revokovaný (třeba nový `hosting-router-key --generate` pro lookup-sync
+  zneplatnil starý). Nový klíč vlož do `report.api_key` i
+  `lookup_sync.api_key`.
+- `report_rejected` s `status: 422` — hosting report odmítl, `details`
+  nesou cesty nálezů; obvykle router novější než hosting (nový `format`)
+  nebo naopak. Nahlaš správci hostingu.
+- `report_rejected` s `status: 413` — tělo přes 256 KB (`bytes` v logu);
+  velmi mnoho aktivních DS za týden.
+- `report_failed` s `reason: http_error/timeout`, nebo 5xx — hosting je
+  nedostupný; router jede dál, report se zkusí za 5 minut. Dostupnost
+  z routeru: `curl -sS -o /dev/null -w '%{http_code}\n' -X POST <report.url>`
+  (bez klíče čekej 401).
+- `report_failed` s `reason: endpoint_missing` (404) — hosting ještě nemá
+  endpoint reportu; upgrade shpd na hostingu.
+- `report_build_failed` — report nešel sestavit z databází (`err`);
+  `sudo shpd-mail doctor` ukáže schéma a cesty.
+- Router hlásí `report_sent`, hosting přesto mlčí — URL míří na jiný
+  hosting (DS) nebo klíč patří jinému řádku routeru.
+
 ## Deník se nezapisuje (`journal_write_failed`)
 
 **Symptom:** v `shpd-mail logs` event `journal_write_failed` s `dropped`

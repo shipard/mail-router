@@ -19,6 +19,7 @@ Kontrakty žijí **v hlavním repu**, tady se nekopírují a nemění:
 |---|---|---|
 | Doručení zprávy | `shipard:docs/mail/api-contract.md` (verze 2.0) | `POST /api/v1/_mail/incoming`, pole, odpovědi, idempotence (`X-Idempotency-Key`) |
 | Lookup zdrojů dat | `shipard:docs/hosting.md` §5.3 | `GET /_hosting/mail/lookup` (klíč routeru `shpd_hk_`, ETag) → tvar `lookup.json` |
+| Report do hostingu | `shipard:docs/hosting.md` §5.3a | `POST /_hosting/mail/report` (klíč routeru): stav a denní počty za 7 dní, bez osobních údajů |
 | Provoz s hostingem | `shipard:docs/operations/mail-router.md` | řádek routeru, klíč, lookup-sync, backfill tokenů |
 | Standard komponenty | `shipard:docs/services.md` | struktura repa, CLI, config, systemd, verze, testy |
 
@@ -54,10 +55,12 @@ mail_router/
 ├── journal.py       # deník verdiktů policy (journal.db) a buffer s dávkovým zápisem
 ├── schema.py        # verze schématu (user_version) a migrace obou databází
 ├── trace.py         # shpd-mail trace: spojení verdiktů, fronty a pokusů
-├── stats.py         # denní počty po zdrojích dat (stats --by-ds, telemetrie)
+├── stats.py         # denní počty po zdrojích dat (stats --by-ds, report do hostingu)
+├── status.py        # stav fronty a lookupu, Stores (status, config-check, report)
 ├── address.py       # rozbor adresy <zdroj dat>[+|--<schránka>]@doména
 ├── lookup.py        # lookup.json s reloadem podle mtime
 ├── lookup_sync.py   # oneshot: lookup z hostingu, validace, atomický zápis
+├── report.py        # oneshot: report stavu a denních počtů do hostingu (§5.3a)
 ├── parser.py        # MIME → ParsedEmail
 ├── client.py        # HTTP klient /_mail/incoming
 ├── alerts.py        # e-mailová upozornění s throttlingem
@@ -72,7 +75,7 @@ tests/unit/, tests/integration/, tests/fakes/
 
 Závislosti tečou jedním směrem: `bin/shpd-mail` → `admin` / systemd;
 `cli`, `admin` → procesy (`policy`, `receiver`,
-`worker`, `lookup_sync`), `trace`, `stats` → `queue`, `journal`, `lookup`,
+`worker`, `lookup_sync`, `report`), `trace`, `stats`, `status` → `queue`, `journal`, `lookup`,
 `client`, `parser`, `address` → `schema`, `models`, `config`. Procesy spolu
 mluví jen přes frontu, deník a `lookup.json`, nikdy přímo.
 
@@ -92,7 +95,7 @@ mluví jen přes frontu, deník a `lookup.json`, nikdy přímo.
   existující sloupce se nemění ani nemažou. Test migrace z předchozí verze
   s daty (`tests/unit/test_schema.py`).
 - **Hosting router nikdy nevolá** — router si stahuje (lookup-sync)
-  a v dalších etapách posílá (telemetrie, #208 D4).
+  a posílá (report, #208 D9–D14).
 - **Osobní údaje zůstávají na routeru**: adresy a předměty jen v logu,
   frontě a deníku na stroji, ven nanejvýš agregované počty (#208 D3, D4).
   Předmět ani obsah se do deníku nezapisují; obsah zprávy vypisuje jedině
@@ -163,6 +166,7 @@ Konkrétní adresy strojů a id zdrojů dat do commitovaných souborů nepiš.
    (hotovo; zbývá převod testovací instance podle `deploy/README.md` §8)
 2. ~~`tasks/receipt-journal.md` — deník příjmu, `trace`, verby fronty (D3)~~
    (hotovo)
-3. telemetrie do hostingu (D4)
+3. ~~`tasks/hosting-report.md` — report stavu a denních počtů do hostingu (D4, D9–D14)~~
+   (hotovo)
 4. nasazení s doménou `shpd.cz` a antispam (D7)
 5. doručení do starého Shipardu (D6)

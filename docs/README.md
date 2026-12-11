@@ -19,6 +19,7 @@ kterého je repozitář uspořádaný: `shipard:docs/services.md`.
 |---|---|
 | Doručení zprávy `POST /api/v1/_mail/incoming` | `shipard:docs/mail/api-contract.md` |
 | Lookup zdrojů dat `GET /_hosting/mail/lookup` | `shipard:docs/hosting.md` §5.3 |
+| Report do hostingu `POST /_hosting/mail/report` | `shipard:docs/hosting.md` §5.3a |
 | Provoz s hostingem (klíč routeru, lookup-sync) | `shipard:docs/operations/mail-router.md` |
 
 ## Rychlá orientace pro správce

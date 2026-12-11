@@ -293,6 +293,82 @@ sudo shpd-mail lookup show firma-xyz@shipard.email
 hosting servíruje všechny aktivní DS s mail tokenem (ds_id i web-id
 slug). Ruční zásahy do `lookup.json` další sync přepíše.
 
+## Report do hostingu
+
+Router každých 5 minut pošle hostingu stav a denní počty
+(`POST /_hosting/mail/report`, kontrakt `shipard:docs/hosting.md` §5.3a,
+#208 D9–D14). Hosting z nich hlídá provoz upozorněními (`router_silent`,
+`router_service_down`, `router_dead_letter`, `router_queue_stuck`,
+`router_lookup_stale`) a ukazuje je adminovi v detailu routeru a DS.
+Hosting router nikdy nevolá. E-mailová upozornění routeru zůstávají jako
+záloha pro případ, kdy report ani hosting nejdou.
+
+**Zapnutí:**
+
+1. Na hostingu: řádek routeru a klíč routeru `shpd_hk_`, typicky tentýž
+   jako pro lookup-sync (`shipard:docs/operations/mail-router.md` §1):
+
+   ```bash
+   sudo shpd-ds hosting-router-key --router <ndx> --generate
+   ```
+
+   Nový klíč zneplatní starý. Když už router jede na lookup-sync, použij
+   klíč z `lookup_sync.api_key`, nebo nový vlož do obou sekcí.
+2. Na routeru do `/etc/shipard-mail-router/config.yaml`:
+
+   ```yaml
+   report:
+     url:     https://portal.example.com/api/v1/_hosting/mail/report
+     api_key: shpd_hk_XXXX
+     timeout: 15            # nepovinné
+   ```
+
+   `journal.retention_days` musí být aspoň 7 (okno reportu), jinak
+   `config-check` hlásí chybu.
+3. Ověř a zapni:
+
+   ```bash
+   sudo shpd-mail config-check
+   sudo shpd-mail report --print    # report, jak by odešel; nic neodešle
+   sudo shpd-mail report            # jeden běh teď a jeho log
+   sudo systemctl enable --now shipard-mail-router-report.timer
+   ```
+
+`install` timer jen nainstaluje, nezapne ho. `status` ukáže timer a
+poslední běh reportu, `doctor` se sekcí `report:` hlídá zapnutý timer
+a úspěšný poslední běh. Bez sekce vypíše `INFO report to hosting off`.
+
+**Co report nese:** verzi a commit instalace (`/opt/shipard-mail-router/revision`,
+zapisuje ho `install` a `upgrade`), schéma databází, stav služeb
+(`systemctl is-active`), čítače fronty, stav lookupu včetně času posledního
+úspěšného lookup-sync (`/var/lib/shipard-mail-router/lookup-sync.json`) a
+denní počty za 7 dní UTC:
+
+- po DS (klíč z `lookup.json`) jen `accepted` (verdikt policy `ok`),
+  `delivered` a `deadLetter` (zprávy přijaté ten den podle současného
+  stavu),
+- odmítnutí jen po dni, verdiktu (`reject`, `defer`) a důvodu, bez DS.
+
+**Co report nenese:** adresy, Message-ID, předměty, IP klientů ani klíč DS
+z odmítnuté adresy (`unknown_data_source`). Kontrola: `sudo shpd-mail
+report --print`. Stejné počty i s odmítnutými klíči ukáže lokálně
+`shpd-mail stats --by-ds`.
+
+**Chyby** (výpadek hostingu příjem ani doručování neovlivní):
+
+| Odpověď | Log | Exit | Co dělat |
+|---|---|---|---|
+| 200 | `report_sent` (INFO) | 0 | nic |
+| 200 s `unknownKeys` > 0 | `report_unknown_keys` (WARNING, `count`) | 0 | hosting nezná některé klíče DS (DS mimo hosting nebo už smazaný); hosting je přeskočí |
+| síťová chyba, timeout, 5xx | `report_failed` (WARNING, `reason`) | 0 | dočasné; trvá-li, hosting po 15 min hlásí `router_silent` |
+| 404 | `report_failed` (WARNING, `reason=endpoint_missing`) | 0 | hosting ještě nemá endpoint reportu (starší verze shpd) |
+| 401 | `report_rejected` (ERROR, `status`, `code`) | 1 | špatný nebo revokovaný klíč routeru |
+| 413 | `report_rejected` (ERROR) | 1 | tělo nad 256 KB; `bytes` v logu |
+| 422 | `report_rejected` (ERROR, `code`, `details`) | 1 | hosting report odmítl; `details` nese cesty nálezů |
+
+Klíč se do logu nikdy nedostane, ani prefixem. Unit s exit 1 skončí jako
+`failed`, což ukáže `status` (`report last run: … (exit-code)`) i `doctor`.
+
 ## Kapacita a limity
 
 **Disk — sleduj:**
@@ -414,6 +490,12 @@ Klíčové eventy (hledej `msg=...`):
 | `lookup_sync_updated`   | lookup-sync: nový obsah atomicky zapsán.               |
 | `lookup_sync_failed`    | lookup-sync: síť/HTTP/validace selhala — jede se na stale lookup. |
 | `lookup_sync_empty_data_sources` | lookup-sync: hosting poslal prázdný seznam DS (zapsáno, ale podezřelé). |
+| `lookup_sync_state_write_failed` | lookup-sync: čas posledního úspěšného ověření (`lookup-sync.json`) nešel zapsat; synchronizace proběhla. |
+| `report_sent`      | Report do hostingu přijat (`bytes`, `data_sources`, `refusals`). |
+| `report_unknown_keys` | Hosting nezná `count` klíčů DS z reportu a přeskočil je. |
+| `report_failed`    | Report neodešel: síť, timeout, 5xx nebo 404 (`reason`, `status`) — exit 0, příště znovu. |
+| `report_rejected`  | Hosting report odmítl (401, 413, 422; `status`, `code`, `details`) — exit 1. [Report do hostingu](#report-do-hostingu). |
+| `report_build_failed` | Report nešel sestavit (databáze, schéma) — exit 1. |
 | `queue_pruned`     | Denní úklid: `content_pruned` zpráv bez obsahu (starší než `content_days`), `rows_deleted` řádků a `attempts_deleted` pokusů, `verdicts_deleted` verdiktů (starší než `retention_days`). `deleted` = `rows_deleted` (dřívější název pole). |
 | `queue_retried`    | Správce vrátil dead letter do fronty (`id`, `ds_id`, `reason`). Identifikátor `shipard-mail-router-admin`. |
 | `queue_dropped`    | Správce smazal dead letter (`id`, `ds_id`, `reason`). Identifikátor `shipard-mail-router-admin`. |
@@ -457,7 +539,8 @@ Před tím, než pustíš na router externí maily, projdi tyto scénáře:
 ```bash
 # 1. Zastavit a disable services a timery
 systemctl disable --now shipard-mail-router.target \
-    shipard-mail-router-lookup-sync.timer shipard-mail-router-prune.timer
+    shipard-mail-router-lookup-sync.timer shipard-mail-router-prune.timer \
+    shipard-mail-router-report.timer
 
 # 2. Postfix back to default (otevři main.cf, odstraň blok shipard-mail-router)
 systemctl reload postfix

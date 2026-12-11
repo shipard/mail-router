@@ -16,15 +16,13 @@ navazují.
 
 ## Stav
 
-Celkem 5 tasků: **naplánováno** 1 · **hotovo** 4.
+Celkem 5 tasků: **hotovo** 5.
 
 Zdroj pravdy je řádek `**Stav:**` v hlavičce každého tasku; tato
 tabulka je generovaná (`scripts/tasks-index.py`). Hotové tasky se
 nevypisují — níže je jen to, co není dokončené.
 
-| Task | Stav | Poznámka |
-|------|------|----------|
-| `hosting-report.md` | naplánováno | #208 D9–D14; nejdřív `shipard:tasks/hosting-mail-router-report.md` |
+Všechny tasky jsou hotové.
 
 <!-- STAV:END -->
 
