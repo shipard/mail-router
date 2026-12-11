@@ -194,3 +194,23 @@ async def test_duplicate_message_id_dedup(pipeline):
     await pipeline["worker"].tick()
     assert len(pipeline["fake"].calls) == 1
     assert pipeline["queue"].stats().get("delivered") == 1
+
+
+@pytest.mark.asyncio
+async def test_receiver_stores_metadata(pipeline):
+    """Message-ID, size and the Postfix queue ID from the topmost Received
+    header land in the queue row (#208 U11, U13)."""
+    eml = (
+        b"Received: from mx.example.org (mx.example.org [192.0.2.10])\r\n"
+        b"\tby mx.shipard.email (Postfix) with ESMTPS id 4XyZ1q2w3eF\r\n"
+        b"\tfor <firma-xyz@shipard.email>; Mon, 18 Apr 2026 14:32:01 +0200 (CEST)\r\n"
+        + SAMPLE_EML
+    )
+    await _send_in_thread(pipeline["sock"], "alice@example.com",
+                          ["firma-xyz@shipard.email", "firma-xyz+faktury@shipard.email"], eml)
+    rows = list(pipeline["queue"].iter_all())
+    assert len(rows) == 2
+    for row in rows:
+        assert row.message_id == "<msg-001@example.com>"
+        assert row.postfix_queue_id == "4XyZ1q2w3eF"
+        assert row.size == len(row.raw_eml) > 0

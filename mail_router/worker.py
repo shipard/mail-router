@@ -6,10 +6,10 @@ import logging
 from datetime import UTC, datetime, timedelta
 
 from .alerts import Alerter
-from .client import ShpdClient
+from .client import DeliveryResult, ShpdClient
 from .config import WorkerConfig
 from .lookup import LookupTable
-from .models import QueueItem
+from .models import Attempt, QueueItem
 from .parser import ParseError, parse_eml
 from .queue import Queue
 
@@ -83,6 +83,7 @@ class Worker:
             self._dead_letter(item, f"parse_error: {exc}")
             return
 
+        started_at = datetime.now(UTC)
         result = await self._client.send(
             ds_config=ds_config,
             mailbox=item.mailbox,
@@ -94,8 +95,11 @@ class Worker:
             idempotency_key=item.idempotency_key if not item.idempotency_key.startswith("nomid-") else None,
         )
 
+        def attempt(outcome: str) -> Attempt:
+            return _attempt(started_at, result, outcome)
+
         if result.success:
-            self._queue.mark_delivered(item.id, result.message_id)
+            self._queue.mark_delivered(item.id, result.message_id, attempt=attempt("delivered"))
             log.info(
                 "delivered",
                 extra={
@@ -108,7 +112,8 @@ class Worker:
             return
 
         if not result.retry:
-            self._dead_letter(item, f"HTTP {result.status_code}: {result.error}")
+            self._dead_letter(item, f"HTTP {result.status_code}: {result.error}",
+                              attempt=attempt("dead_letter"))
             return
 
         next_attempt = item.attempt_count + 1
@@ -116,6 +121,7 @@ class Worker:
             self._dead_letter(
                 item,
                 f"max_attempts exceeded after HTTP {result.status_code}: {result.error}",
+                attempt=attempt("dead_letter"),
             )
             return
 
@@ -125,6 +131,7 @@ class Worker:
             attempt_count=next_attempt,
             next_attempt_at=datetime.now(UTC) + timedelta(seconds=delay),
             last_error=f"HTTP {result.status_code}: {result.error}",
+            attempt=attempt("retry"),
         )
         log.warning(
             "retry_scheduled",
@@ -141,8 +148,10 @@ class Worker:
         idx = min(attempt, len(self._config.backoff) - 1)
         return int(self._config.backoff[idx])
 
-    def _dead_letter(self, item: QueueItem, reason: str) -> None:
-        self._queue.mark_dead_letter(item.id, reason)
+    def _dead_letter(self, item: QueueItem, reason: str, *, attempt: Attempt | None = None) -> None:
+        """``attempt`` is None when the data source was never called (not in
+        lookup, unparsable message): ``attempts`` holds API calls only."""
+        self._queue.mark_dead_letter(item.id, reason, attempt=attempt)
         log.error(
             "dead_letter",
             extra={"id": item.id, "ds_id": item.ds_id, "reason": reason},
@@ -168,3 +177,15 @@ class Worker:
                 subject=f"queue backlog {pending} > {self._queue_size_threshold}",
                 body=f"Queue stats: {stats}\n",
             )
+
+
+def _attempt(started_at: datetime, result: DeliveryResult, outcome: str) -> Attempt:
+    return Attempt(
+        started_at=started_at,
+        finished_at=datetime.now(UTC),
+        outcome=outcome,
+        # 0 = no HTTP response (timeout, network error) → NULL in the history.
+        status_code=result.status_code or None,
+        error=result.error,
+        idempotent_replay=result.idempotent_replay,
+    )

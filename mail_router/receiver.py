@@ -5,8 +5,10 @@ import contextlib
 import email
 import logging
 import os
+import re
 import uuid
 from email import policy as email_policy
+from email.parser import BytesHeaderParser
 from pathlib import Path
 from typing import Any
 
@@ -20,17 +22,38 @@ from .queue import Queue
 log = logging.getLogger(__name__)
 
 
-def _extract_message_id(raw: bytes) -> str | None:
-    """Pull Message-ID from a raw .eml without parsing the whole body."""
+# "… by mx.shipard.email (Postfix) with ESMTPS id 4XyZ1q2w3e for <…>; …"
+_POSTFIX_ID_RE = re.compile(r"\(Postfix\).*?\bid\s+([0-9A-Za-z]+)\b", re.S)
+
+
+def _parse_headers(raw: bytes) -> email.message.Message | None:
     try:
-        # Read only headers — cheap.
-        msg = email.message_from_bytes(raw, policy=email_policy.default)
+        # Headers only — cheap even for large messages.
+        return BytesHeaderParser(policy=email_policy.default).parsebytes(raw)
     except Exception:  # noqa: BLE001
         return None
-    mid = msg.get("Message-ID") or msg.get("Message-Id") or msg.get("message-id")
+
+
+def _extract_message_id(raw: bytes) -> str | None:
+    msg = _parse_headers(raw)
+    mid = msg.get("Message-ID") if msg is not None else None
     if not mid:
         return None
-    return str(mid).strip()
+    # Same normalisation as before schema version 2: the idempotency key is
+    # derived from it and must not change across an upgrade.
+    return str(mid).strip() or None
+
+
+def extract_postfix_queue_id(raw: bytes) -> str | None:
+    """Queue ID from the topmost ``Received:`` header, the one our Postfix
+    adds when it accepts the message (#208 U13, docs/architecture.md).
+    None when the topmost header is not from Postfix."""
+    msg = _parse_headers(raw)
+    received = msg.get_all("Received") if msg is not None else None
+    if not received:
+        return None
+    match = _POSTFIX_ID_RE.search(str(received[0]))
+    return match.group(1) if match else None
 
 
 class LMTPHandler:
@@ -66,6 +89,7 @@ class LMTPHandler:
         raw: bytes = envelope.content or b""
         sender: str = envelope.mail_from or ""
         message_id = _extract_message_id(raw)
+        postfix_queue_id = extract_postfix_queue_id(raw)
 
         try:
             for rcpt in envelope.rcpt_tos:
@@ -88,6 +112,8 @@ class LMTPHandler:
                     mailbox=parsed.mailbox,
                     idempotency_key=key,
                     raw_eml=raw,
+                    message_id=message_id,
+                    postfix_queue_id=postfix_queue_id,
                 )
                 log.info(
                     "mail_enqueued" if created else "mail_duplicate",
@@ -99,6 +125,7 @@ class LMTPHandler:
                         "sender": sender,
                         "size": len(raw),
                         "message_id": message_id,
+                        "postfix_queue_id": postfix_queue_id,
                     },
                 )
         except Exception as exc:  # noqa: BLE001

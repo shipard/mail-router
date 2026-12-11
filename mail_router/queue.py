@@ -1,13 +1,14 @@
 from __future__ import annotations
 
+import contextlib
 import logging
 import sqlite3
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from .models import QueueItem
+from .models import Attempt, QueueItem
 from .schema import Migration, connect, migrate
 
 log = logging.getLogger(__name__)
@@ -90,6 +91,21 @@ def _parse_ts(value: str | None) -> datetime | None:
     return dt
 
 
+def _ts(dt: datetime) -> str:
+    return dt.astimezone(UTC).replace(tzinfo=None, microsecond=0).isoformat(sep=" ")
+
+
+def _row_to_attempt(row: sqlite3.Row) -> Attempt:
+    return Attempt(
+        started_at=_parse_ts(row["started_at"]) or _utcnow(),
+        finished_at=_parse_ts(row["finished_at"]) or _utcnow(),
+        outcome=row["outcome"],
+        status_code=row["status_code"],
+        error=row["error"],
+        idempotent_replay=bool(row["idempotent_replay"]),
+    )
+
+
 def _row_to_item(row: sqlite3.Row) -> QueueItem:
     return QueueItem(
         id=row["id"],
@@ -146,6 +162,8 @@ class Queue:
         mailbox: str | None,
         idempotency_key: str,
         raw_eml: bytes,
+        message_id: str | None = None,
+        postfix_queue_id: str | None = None,
     ) -> tuple[int, bool]:
         """Insert a new row; return (id, created). If idempotency_key already
         exists the existing row id is returned with created=False.
@@ -155,8 +173,9 @@ class Queue:
                 """
                 INSERT INTO queue
                     (state, received_at, sender_email, recipient_email,
-                     ds_id, mailbox, idempotency_key, raw_eml)
-                VALUES ('pending', ?, ?, ?, ?, ?, ?, ?)
+                     ds_id, mailbox, idempotency_key, raw_eml,
+                     message_id, size, postfix_queue_id)
+                VALUES ('pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(idempotency_key) DO NOTHING
                 """,
                 (
@@ -167,6 +186,9 @@ class Queue:
                     mailbox,
                     idempotency_key,
                     raw_eml,
+                    message_id,
+                    len(raw_eml),
+                    postfix_queue_id,
                 ),
             )
             if cur.rowcount == 1:
@@ -201,8 +223,8 @@ class Queue:
                 ids = [row["id"] for row in rows]
                 placeholders = ",".join("?" * len(ids))
                 self._conn.execute(
-                    f"UPDATE queue SET state='in_flight' WHERE id IN ({placeholders})",
-                    ids,
+                    f"UPDATE queue SET state='in_flight', picked_at=? WHERE id IN ({placeholders})",
+                    [now, *ids],
                 )
                 self._conn.execute("COMMIT")
             except Exception:
@@ -210,9 +232,38 @@ class Queue:
                 raise
         return [_row_to_item(r) for r in rows]
 
-    def mark_delivered(self, item_id: int, delivered_message_id: str | None) -> None:
+    @contextlib.contextmanager
+    def _transaction(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
-            self._conn.execute(
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    @staticmethod
+    def _insert_attempt(conn: sqlite3.Connection, item_id: int, attempt: Attempt | None) -> None:
+        """Same transaction as the state change (#208 U11)."""
+        if attempt is None:
+            return
+        conn.execute(
+            """
+            INSERT INTO attempts (queue_id, started_at, finished_at, status_code,
+                                  outcome, error, idempotent_replay)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (item_id, _ts(attempt.started_at), _ts(attempt.finished_at),
+             attempt.status_code, attempt.outcome, attempt.error,
+             int(attempt.idempotent_replay)),
+        )
+
+    def mark_delivered(
+        self, item_id: int, delivered_message_id: str | None, *, attempt: Attempt | None = None,
+    ) -> None:
+        with self._transaction() as conn:
+            conn.execute(
                 """
                 UPDATE queue
                 SET state='delivered',
@@ -223,6 +274,7 @@ class Queue:
                 """,
                 (_utcnow().isoformat(sep=" "), delivered_message_id, item_id),
             )
+            self._insert_attempt(conn, item_id, attempt)
 
     def mark_retry(
         self,
@@ -231,9 +283,10 @@ class Queue:
         attempt_count: int,
         next_attempt_at: datetime,
         last_error: str,
+        attempt: Attempt | None = None,
     ) -> None:
-        with self._lock:
-            self._conn.execute(
+        with self._transaction() as conn:
+            conn.execute(
                 """
                 UPDATE queue
                 SET state='pending',
@@ -242,17 +295,13 @@ class Queue:
                     last_error=?
                 WHERE id=?
                 """,
-                (
-                    attempt_count,
-                    next_attempt_at.astimezone(UTC).replace(tzinfo=None).isoformat(sep=" "),
-                    last_error,
-                    item_id,
-                ),
+                (attempt_count, _ts(next_attempt_at), last_error, item_id),
             )
+            self._insert_attempt(conn, item_id, attempt)
 
-    def mark_dead_letter(self, item_id: int, reason: str) -> None:
-        with self._lock:
-            self._conn.execute(
+    def mark_dead_letter(self, item_id: int, reason: str, *, attempt: Attempt | None = None) -> None:
+        with self._transaction() as conn:
+            conn.execute(
                 """
                 UPDATE queue
                 SET state='dead_letter',
@@ -262,16 +311,35 @@ class Queue:
                 """,
                 (reason, reason, item_id),
             )
+            self._insert_attempt(conn, item_id, attempt)
 
     def requeue_in_flight(self) -> int:
         """On worker startup, anything stuck in `in_flight` means the previous
-        worker crashed mid-delivery. Put it back to pending so it retries.
+        worker crashed mid-delivery. Put it back to pending so it retries and
+        close the interrupted attempt as ``retry`` / ``worker restart``.
         Idempotent; returns the number of rows touched."""
-        with self._lock:
-            cur = self._conn.execute(
-                "UPDATE queue SET state='pending', next_attempt_at=NULL WHERE state='in_flight'"
+        now = _utcnow().isoformat(sep=" ")
+        with self._transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO attempts (queue_id, started_at, finished_at, outcome, error)
+                SELECT id, picked_at, ?, 'retry', 'worker restart'
+                FROM queue WHERE state='in_flight' AND picked_at IS NOT NULL
+                """,
+                (now,),
+            )
+            cur = conn.execute(
+                "UPDATE queue SET state='pending', next_attempt_at=NULL, picked_at=NULL"
+                " WHERE state='in_flight'"
             )
             return cur.rowcount or 0
+
+    def attempts(self, item_id: int) -> list[Attempt]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM attempts WHERE queue_id=? ORDER BY id", (item_id,)
+            ).fetchall()
+        return [_row_to_attempt(r) for r in rows]
 
     def stats(self) -> dict[str, int]:
         with self._lock:
@@ -286,11 +354,11 @@ class Queue:
         ``oldest_pending_age`` — seconds since the oldest pending item was
         received (None when nothing waits).
 
-        ``in_flight_stale`` — in_flight items that became due more than
-        ``stale_after`` seconds ago. The queue has no "picked up at" column,
-        so the due time (``next_attempt_at``, or ``received_at`` for the first
-        attempt) is used: an upper bound of the time spent in flight. A
-        delivery normally stays in flight for at most ``http_timeout``.
+        ``in_flight_stale`` — in_flight items picked up by a worker more
+        than ``stale_after`` seconds ago (``picked_at``). A delivery normally
+        stays in flight for at most ``http_timeout``. Rows picked up before
+        schema version 2 have no ``picked_at``; for them the due time is an
+        upper bound.
         """
         now = _utcnow()
         with self._lock:
@@ -298,12 +366,14 @@ class Queue:
                 "SELECT MIN(received_at) AS t FROM queue WHERE state='pending'"
             ).fetchone()
             in_flight = self._conn.execute(
-                "SELECT received_at, next_attempt_at FROM queue WHERE state='in_flight'"
+                "SELECT received_at, next_attempt_at, picked_at FROM queue"
+                " WHERE state='in_flight'"
             ).fetchall()
         oldest = _parse_ts(pending["t"]) if pending else None
         stale = 0
         for row in in_flight:
-            due = _parse_ts(row["next_attempt_at"]) or _parse_ts(row["received_at"])
+            due = (_parse_ts(row["picked_at"]) or _parse_ts(row["next_attempt_at"])
+                   or _parse_ts(row["received_at"]))
             if due is not None and (now - due).total_seconds() > stale_after:
                 stale += 1
         return {

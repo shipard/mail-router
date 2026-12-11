@@ -19,6 +19,7 @@ from .lookup_sync import sync_once
 from .policy import PolicyServer
 from .queue import Queue
 from .receiver import LMTPReceiver
+from .schema import SchemaTooNew
 from .worker import Worker
 
 log = logging.getLogger("mail_router.cli")
@@ -129,18 +130,30 @@ def run_policy(argv: list[str] | None = None) -> int:
     return asyncio.run(_run_policy(config))
 
 
+def _run_with_queue(coro) -> int:  # noqa: ANN001
+    """A database newer than the code (rolled-back upgrade) stops the daemon
+    with one readable line instead of a traceback (#208 U12)."""
+    try:
+        return asyncio.run(coro)
+    except SchemaTooNew as exc:
+        log.error("schema_too_new", extra={"db": exc.name, "found": exc.found,
+                                           "known": exc.known})
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
 def run_receiver(argv: list[str] | None = None) -> int:
     args = _parse_args(argv or sys.argv[1:], "Shipard mail-router LMTP receiver")
     config = _load_config(args.config)
     configure_logging(config.log_level)
-    return asyncio.run(_run_receiver(config))
+    return _run_with_queue(_run_receiver(config))
 
 
 def run_worker(argv: list[str] | None = None) -> int:
     args = _parse_args(argv or sys.argv[1:], "Shipard mail-router delivery worker")
     config = _load_config(args.config)
     configure_logging(config.log_level)
-    return asyncio.run(_run_worker(config))
+    return _run_with_queue(_run_worker(config))
 
 
 def run_lookup_sync(argv: list[str] | None = None) -> int:

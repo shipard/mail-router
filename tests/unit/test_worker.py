@@ -155,3 +155,74 @@ async def test_worker_duplicate_message_id_idempotent(ctx):
     await ctx["worker"].tick()
     item = ctx["queue"].get(id1)
     assert item.state == "delivered"
+
+
+# ---------------------------------------------------------------------------
+# Attempt history (#208 U11)
+# ---------------------------------------------------------------------------
+
+
+def _history(ctx, item_id):
+    return [(a.outcome, a.status_code, a.idempotent_replay)
+            for a in ctx["queue"].attempts(item_id)]
+
+
+@pytest.mark.asyncio
+async def test_history_success(ctx):
+    item_id = ctx["enqueue"]()
+    ctx["responses"].append(httpx.Response(
+        201, json={"success": True, "data": {"ndx": 1, "message_id": "M", "idempotent_replay": True}}
+    ))
+    await ctx["worker"].tick()
+    assert _history(ctx, item_id) == [("delivered", 201, True)]
+
+
+@pytest.mark.asyncio
+async def test_history_retry_then_dead_letter(ctx):
+    item_id = ctx["enqueue"]()
+    ctx["responses"].extend([
+        httpx.Response(503, json={"success": False, "error": {"code": "X", "message": "down"}}),
+        httpx.Response(422, json={"success": False, "error": {"code": "V", "message": "bad"}}),
+    ])
+    await ctx["worker"].tick()
+    ctx["queue"].mark_retry(item_id, attempt_count=1,
+                            next_attempt_at=datetime.now(UTC) - timedelta(seconds=1),
+                            last_error="x")
+    await ctx["worker"].tick()
+    assert _history(ctx, item_id) == [("retry", 503, False), ("dead_letter", 422, False)]
+    assert ctx["queue"].attempts(item_id)[0].error == "X: down"
+
+
+@pytest.mark.asyncio
+async def test_history_network_error_has_no_status(ctx):
+    item_id = ctx["enqueue"]()
+
+    def boom(request):
+        raise httpx.ConnectError("refused")
+
+    ctx["client"]._client._transport = httpx.MockTransport(boom)
+    await ctx["worker"].tick()
+    [attempt] = ctx["queue"].attempts(item_id)
+    assert (attempt.outcome, attempt.status_code) == ("retry", None)
+    assert attempt.error.startswith("network:")
+
+
+@pytest.mark.asyncio
+async def test_no_attempt_without_api_call(ctx):
+    item_id, _ = ctx["queue"].enqueue(
+        sender_email="a@x", recipient_email="neznamy@shipard.email", ds_id="neznamy",
+        mailbox=None, idempotency_key="k-unknown", raw_eml=b"x",
+    )
+    await ctx["worker"].tick()
+    assert ctx["queue"].get(item_id).state == "dead_letter"
+    assert ctx["queue"].attempts(item_id) == []
+
+
+@pytest.mark.asyncio
+async def test_history_worker_restart(ctx):
+    item_id = ctx["enqueue"]()
+    ctx["queue"].dequeue_batch(10)  # a worker picked it up and died
+    ctx["worker"].stop()
+    await ctx["worker"].run_forever()  # requeues on start, then stops
+    assert _history(ctx, item_id)[0] == ("retry", None, False)
+    assert ctx["queue"].attempts(item_id)[0].error == "worker restart"
