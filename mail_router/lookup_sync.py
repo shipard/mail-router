@@ -23,6 +23,10 @@ successful check in the state directory (``lookup-sync.json`` next to
 ``queue_db``, #208 U25) — the lookup mtime changes only with the content,
 so it cannot say whether the hosting still answers. The report and
 ``status`` read it; a failed write is a warning, never a failed sync.
+
+After writing a new lookup, its ``hosts`` are compared with Postfix's
+``virtual_mailbox_domains``; a difference is the warning
+``postfix_domains_out_of_sync`` (#208 U36). Postfix is never reloaded here.
 """
 
 from __future__ import annotations
@@ -38,6 +42,7 @@ import httpx
 
 from .config import Config
 from .lookup import LookupInvalid, validate_lookup
+from .postfix import Postconf, PostfixError, domains_out_of_sync
 from .status import sync_state_path
 
 log = logging.getLogger("mail_router.lookup_sync")
@@ -82,7 +87,8 @@ def _record_ok(config: Config) -> None:
         log.warning("lookup_sync_state_write_failed", extra={"path": str(path), "err": str(exc)})
 
 
-def sync_once(config: Config, *, client: httpx.Client | None = None) -> int:
+def sync_once(config: Config, *, client: httpx.Client | None = None,
+              postconf: Postconf | None = None) -> int:
     """One fetch-validate-write cycle. Returns the process exit code."""
     sync = config.lookup_sync
     if sync is None:
@@ -155,4 +161,19 @@ def sync_once(config: Config, *, client: httpx.Client | None = None) -> int:
         "etag": response.headers.get("ETag"),
     })
     _record_ok(config)
+    _check_postfix_domains(payload["hosts"], postconf)
     return 0
+
+
+def _check_postfix_domains(hosts: list[str], postconf: Postconf | None) -> None:
+    """U36: a new lookup may bring domains Postfix does not accept yet. Only
+    a warning — Postfix is reloaded by `shpd-mail postfix apply`, never here."""
+    try:
+        out = domains_out_of_sync(hosts, postconf or Postconf())
+    except PostfixError as exc:
+        log.debug("postfix_domains_unknown", extra={"err": str(exc)})
+        return
+    if out is not None:
+        log.warning("postfix_domains_out_of_sync", extra={
+            "missing_in_postfix": out[0], "extra_in_postfix": out[1],
+        })

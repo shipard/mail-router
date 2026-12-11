@@ -371,8 +371,11 @@ Installed. The service was NOT started. Next:
   1. Edit $CONFIG and $LOOKUP
      (or configure lookup_sync in config.yaml), then:
        sudo shpd-mail config-check
-  2. Postfix main.cf — see $SRC_DIR/deploy/postfix/main.cf.example
-       sudo systemctl restart postfix
+  2. Postfix main.cf — the keys the router manages (domains from the lookup,
+     transport, policy, rspamd milter, size, TLS), with a backup:
+       sudo shpd-mail postfix check
+       sudo shpd-mail postfix apply
+     (once, after the first install, also: sudo systemctl restart postfix)
   3. Start the router and the daily queue prune:
        sudo systemctl enable --now $TARGET shipard-mail-router-prune.timer
      optional, lookup.json from the hosting:
@@ -782,7 +785,7 @@ cmd_doctor() {
         else
             fail "postfix is not in group $SERVICE_USER — sudo shpd-mail install"
         fi
-        doctor_main_cf "$check_json" "$config_ok"
+        doctor_main_cf "$config_ok"
     fi
 
     # antispam in front of Postfix (#208 D15–D22)
@@ -863,33 +866,39 @@ doctor_schema() {
         || echo "FAIL schema-info did not run: $schema_json")
 }
 
+# The managed main.cf keys (#208 U35): the same computation as
+# `shpd-mail postfix check`.
 doctor_main_cf() {
-    local transport restrictions domains
-    transport="$(postconf -h virtual_transport 2>/dev/null || true)"
-    restrictions="$(postconf -h smtpd_recipient_restrictions 2>/dev/null || true)"
-    domains="$(postconf -h virtual_mailbox_domains 2>/dev/null || true)"
-    if [[ "$transport" == lmtp:unix:*shipard-mail-router/lmtp.sock ]]; then
-        ok "main.cf virtual_transport = $transport"
-    else
-        fail_if_running "main.cf virtual_transport is '$transport', expected lmtp:unix:/var/run/shipard-mail-router/lmtp.sock (deploy/postfix/main.cf.example)"
-    fi
-    if [[ "$restrictions" == *"check_policy_service unix:"*"shipard-mail-router/policy.sock"* ]]; then
-        ok "main.cf smtpd_recipient_restrictions use the policy server"
-    else
-        fail_if_running "main.cf smtpd_recipient_restrictions do not call check_policy_service unix:/var/run/shipard-mail-router/policy.sock"
-    fi
-    if [[ $2 -eq 1 ]]; then
-        local host missing=()
-        while read -r host; do
-            [[ -z "$host" ]] && continue
-            [[ " ${domains//,/ } " == *" $host "* ]] || missing+=("$host")
-        done < <(json_get '"\n".join(d["lookup"].get("hosts", []))' <<<"$1")
-        if [[ ${#missing[@]} -eq 0 ]]; then
-            ok "main.cf virtual_mailbox_domains cover the lookup hosts"
-        else
-            fail_if_running "main.cf virtual_mailbox_domains ('$domains') miss lookup hosts: ${missing[*]}"
-        fi
-    fi
+    [[ $1 -eq 1 ]] || return 0
+    local out line n=0
+    out="$(admin postfix-check --json 2>&1)" || true
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        n=$((n + 1))
+        case "$line" in
+            ERROR*) fail "main.cf: ${line#ERROR }" ;;
+            *) fail_if_running "main.cf $line — sudo shpd-mail postfix apply" ;;
+        esac
+    done < <(json_get '"\n".join((["ERROR " + d["error"]] if d["error"] else []) + [
+        "%s is %r, expected %r" % (c["key"], c["current"], c["desired"]) for c in d["changes"]])' \
+        <<<"$out" 2>/dev/null || echo "ERROR postfix-check did not run: $out")
+    [[ $n -eq 0 ]] && ok "main.cf: the managed keys have their values (shpd-mail postfix check)"
+    return 0
+}
+
+cmd_postfix() {
+    case "${1:-}" in
+        check)
+            shift
+            admin postfix-check "$@"
+            ;;
+        apply)
+            [[ $# -eq 1 ]] || die "usage: shpd-mail postfix apply"
+            need_root "postfix apply"
+            admin_root postfix-apply
+            ;;
+        *) die "usage: shpd-mail postfix check [--json] | apply" ;;
+    esac
 }
 
 # The rspamd files the router owns must match the repository (U31).
@@ -1047,6 +1056,8 @@ Mail-router verbs:
                                  queue counts, today's numbers, daily per data source
   lookup show <address> [--json] how an address is routed (token shown as prefix only)
   lookup-sync                    run lookup-sync now and show its result (root)
+  postfix check [--json]         managed main.cf keys that differ (exit 1 when any)
+  postfix apply                  set them (backup, postconf -e, postfix check, reload) (root)
   report [--print]               send the report to the hosting now and show its result
                                  (root); --print = show the report, send nothing
 
@@ -1073,6 +1084,7 @@ main() {
             ;;
         lookup-sync) cmd_lookup_sync "$@" ;;
         report) cmd_report "$@" ;;
+        postfix) cmd_postfix "$@" ;;
         trace) cmd_trace "$@" ;;
         queue) admin queue "$@" ;;
         dlq) admin queue list --state dead_letter "$@" ;;

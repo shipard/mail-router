@@ -22,7 +22,7 @@ from typing import Any
 
 import httpx
 
-from . import __version__, report, rspamd
+from . import __version__, postfix, report, rspamd
 from . import journal as journal_schema
 from . import queue as queue_schema
 from .address import parse_recipient
@@ -601,6 +601,60 @@ def cmd_rspamd_install(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# shpd-mail postfix check | apply (#208 D17, U35)
+# ---------------------------------------------------------------------------
+
+#: The Postfix commands; tests replace it.
+postconf_factory: Callable[[], postfix.Postconf] = postfix.Postconf
+
+
+def _fmt_value(value: str | None) -> str:
+    return "(unknown key)" if value is None else (value or "(empty)")
+
+
+def cmd_postfix_check(args: argparse.Namespace) -> int:
+    """Exit 0 = main.cf matches, 1 = it differs, 2 = cannot tell."""
+    config = _load(args.config)
+    try:
+        changes = postfix.check(config, postconf_factory())
+    except postfix.PostfixError as exc:
+        if args.json:
+            _print_json({"ok": False, "changes": [], "error": str(exc)})
+        else:
+            print(f"postfix check: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        _print_json({"ok": not changes, "changes": [c.as_dict() for c in changes],
+                     "error": None})
+    elif changes:
+        for c in changes:
+            print(f"{c.key}: {_fmt_value(c.current)} → {_fmt_value(c.desired)}")
+    else:
+        print("main.cf: every managed key has its value")
+    return 1 if changes else 0
+
+
+def cmd_postfix_apply(args: argparse.Namespace) -> int:
+    config = _load(args.config)
+    try:
+        result = postfix.apply(config, postconf_factory())
+    except postfix.PostfixError as exc:
+        audit.error("postfix_apply_failed", extra={"err": str(exc)})
+        print(f"postfix apply: {exc}", file=sys.stderr)
+        return 1
+    if not result.changes:
+        print("main.cf: every managed key has its value, nothing to do")
+        return 0
+    for c in result.changes:
+        print(f"{c.key}: {_fmt_value(c.current)} → {_fmt_value(c.desired)}")
+    print(f"backup: {result.backup}")
+    print("postfix check OK, postfix reloaded")
+    audit.info("postfix_applied", extra={"keys": [c.key for c in result.changes],
+                                          "backup": str(result.backup)})
+    return 0
+
+
+# ---------------------------------------------------------------------------
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -679,6 +733,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("list-dlq", help="list recent dead-letter items (JSON lines)")
     p.add_argument("--limit", type=int, default=50)
     p.set_defaults(func=cmd_list_dlq)
+
+    p = sub.add_parser("postfix-check", help="managed main.cf keys that differ (read-only)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_postfix_check)
+
+    p = sub.add_parser("postfix-apply", help="set the managed main.cf keys, reload (root)")
+    p.set_defaults(func=cmd_postfix_apply)
 
     for verb, func, text in (
         ("rspamd-files", cmd_rspamd_files, "compare the managed rspamd files (read-only)"),
