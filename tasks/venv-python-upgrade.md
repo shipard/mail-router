@@ -1,6 +1,27 @@
 # Venv po upgradu Pythonu v OS (#208)
 
-**Stav:** naplánováno
+**Stav:** hotovo — 2026-12-12, #208 U42–U46, ověřeno na testovacím serveru
+
+> **Výsledek (2026-12-12).** Verze 0.4.1. `venv_state` v `bin/shpd-mail`
+> rozliší `missing` / `stale` / `broken` / `ok` a používají ho `install`,
+> `upgrade`, `status`, `doctor` i datové verby (`require_venv` místo
+> `have_venv`). Rada je všude `sudo shpd-mail upgrade`, protože
+> restartuje target.
+>
+> Rozhodnutí navíc:
+> - `pyvenv.cfg` bez čitelné verze (nebo neznámá verze `python3`) není
+>   nikdy `stale`. Rozhoduje import, mazat se smí jen při jisté neshodě.
+> - `broken` je i venv bez `bin/shipard-mail-router-admin` (dřívější
+>   `have_venv`).
+> - `status` při `stale` / `broken` vrací 1, při `missing` dál 0.
+> - Opravný `upgrade` před restartem zavolá `systemctl reset-failed` pro
+>   služby routeru.
+> - Skript jde načíst přes `source` (guard na posledním řádku), testy
+>   v `tests/unit/test_shpd_mail_venv.py` volají jednotlivé funkce.
+>
+> Na serveru: po `install` (bez restartu) se služby rozběhly samy díky
+> `Restart=on-failure`. Simulace `stale` s příchozím commitem (oprava
+> v `upgrade_after_pull`, tedy v novém skriptu) prošla také.
 
 ## Proč
 
@@ -81,20 +102,20 @@ takže oprava je bezpečná: smazat a vytvořit znovu.
 
 ## Hotovo když
 
-- [ ] Na testovacím serveru: zastaralý venv nasimuluj tak, že
+- [x] Na testovacím serveru: zastaralý venv nasimuluj tak, že
       v `pyvenv.cfg` přepíšeš `version` na `3.12.3` a přejmenuješ
       `lib/python3.14` na `lib/python3.12`, pak restartuj target
       (služby padají).
-- [ ] `status` a `doctor` hlásí `stale` s oběma verzemi a radou.
-- [ ] `sudo shpd-mail upgrade --dry-run` bez nových commitů vypíše plán
+- [x] `status` a `doctor` hlásí `stale` s oběma verzemi a radou.
+- [x] `sudo shpd-mail upgrade --dry-run` bez nových commitů vypíše plán
       opravy a nic nezmění. `sudo shpd-mail upgrade` venv vytvoří znovu,
       doinstaluje balíček, restartuje target a `doctor` je bez FAIL.
       Testovací zpráva do zkušebního DS projde.
-- [ ] Stejná simulace a `sudo shpd-mail install` venv také opraví (bez
+- [x] Stejná simulace a `sudo shpd-mail install` venv také opraví (bez
       restartu, jak `install` dělá dnes).
-- [ ] Simulace `broken` (smazaný `site-packages/mail_router*`
+- [x] Simulace `broken` (smazaný `site-packages/mail_router*`
       ve správném venvu): `install` / `upgrade` venv nemažou,
       jen doinstalují.
-- [ ] `pytest`, `ruff`, `shellcheck` zelené; verze 0.4.1; commit česky
+- [x] `pytest`, `ruff`, `shellcheck` zelené; verze 0.4.1; commit česky
       s `#208`; hlavička `**Stav:**` a `python3 scripts/tasks-index.py`
       ve stejném commitu. **Push jen na pokyn.**
