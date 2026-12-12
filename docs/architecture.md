@@ -41,11 +41,15 @@
                        │ poll every 5s
                        ↓
                ┌───────────────┐
-               │    worker     │   httpx POST /api/v1/_mail/incoming
+               │    worker     │   klient podle lookupu (target)
                │               │   backoff [0, 60, 300, 1800]s, MAX=4
                └───────┬───────┘
-                       ↓
-                 shpd HTTP API
+          target: shpd │            target: legacy
+            ┌──────────┴──────────┐
+            ↓                     ↓
+   Nový Shipard               starý Shipard
+   POST /api/v1/_mail/        POST /papi/mailRouter
+   incoming (multipart)       (surové .eml)
 ```
 
 ## Tři procesy — proč
@@ -161,6 +165,30 @@ normalizují pryč. `--` je bezpečný fallback. Viz diskuzi ze 17. 4. 2026.
 
 Implementace: `mail_router.address.parse_recipient()`.
 
+## Cíle doručení (#208 D23–D29)
+
+Záznam zdroje dat v `lookup.json` nese `target` (`shpd:docs/hosting.md`
+§5.3): `shpd` (Nový Shipard, chybějící pole) nebo `legacy` (starý Shipard).
+Worker podle něj vybere klienta na jednom místě (`Worker._process`,
+slovník `clients` sestavený v `cli._run_worker`):
+
+| `target` | Klient | Požadavek | Kontrakt |
+|---|---|---|---|
+| `shpd` | `ShpdClient` | `POST <api_url>/api/v1/_mail/incoming`, multipart s rozebranými poli a přílohami | `shipard:docs/mail/api-contract.md` |
+| `legacy` | `LegacyClient` | `POST <api_url>/papi/mailRouter?subAddress=<schránka>`, tělo surové `.eml` (`message/rfc822`) | `shipard-old:modules/wkf/core/docs/mail-router.md` |
+
+Oba klienti mají stejné rozhraní (`send(...) -> DeliveryResult`), posílají
+`Authorization: Bearer <api_token>` a odpověď (stejný tvar na obou
+stranách) čte jedna funkce `client.interpret_response`. Fronta, deník,
+retry, dead letter, upozornění a report jsou společné; `attempts.target`
+zaznamená, kam pokus šel, a ukáže ho `trace` i `queue show`. Report do
+hostingu počítá doručení pod klíčem zdroje dat beze změny formátu — staré
+zdroje dat hosting zatím nezná (`unknownKeys`), spáruje je evidence
+(#208 D28).
+
+Jiná hodnota `target` je chyba celého lookupu (`lookup_problems`):
+lookup-sync ho nezapíše a router jede na posledním platném.
+
 ## Idempotence
 
 Klíč: `sha256(domain + "/" + local_part + "/" + message_id)`.
@@ -170,13 +198,15 @@ Klíč: `sha256(domain + "/" + local_part + "/" + message_id)`.
   retryuje kvůli 451 po DB selhání.
 - Klíč se posílá i v HTTP headeru `X-Idempotency-Key` → shpd vrátí uloženou
   odpověď při replay (`idempotent_replay: true`) bez duplikátu záznamu.
-- Mail bez RFC `Message-ID` → klíč se negeneruje (interně ukládáme
-  `nomid-<uuid4>` pro unikátní index, ale do headeru jde `None`).
+- Mail bez RFC `Message-ID` → stabilní klíč nevznikne; interně ukládáme
+  `nomid-<uuid4>` pro unikátní index. Nový Shipard ho v headeru nedostane
+  (header je tam volitelný), starý Shipard header vyžaduje, takže dostane
+  `nomid-…` — opakování téže položky fronty je pak replay.
 
 ## Retry / dead-letter
 
-- 2xx → `delivered`.
-- 4xx (kromě 408/429) → `dead_letter` ihned (retry nepomůže).
+- 201 → `delivered` (i `idempotent_replay`); jiné 2xx a 3xx → `dead_letter`.
+- 4xx → `dead_letter` ihned (retry nepomůže).
 - 5xx, timeout, connection error → retry s backoff `[0, 60, 300, 1800]` s.
   Po `max_attempts` (default 4) → `dead_letter`.
 
@@ -319,6 +349,7 @@ z doby před verzováním má `user_version = 0` a migrace 1 ji díky
 |---|---|---|
 | `queue.db` | 1 | původní schéma |
 | `queue.db` | 2 | `message_id`, `size`, `postfix_queue_id`, `picked_at`, `content_pruned_at`, tabulka `attempts`, indexy pro `trace` |
+| `queue.db` | 3 | `attempts.target` — druh cíle doručení (#208 U49) |
 | `journal.db` | 1 | `rcpt_verdicts` |
 | `journal.db` | 2 | tabulka `eod_records` (U37) |
 

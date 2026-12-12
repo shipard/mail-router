@@ -21,6 +21,8 @@ LOOKUP = {
     "data_sources": {
         "firma-xyz": {"api_url": "https://shpd.example.com", "api_token": TOKEN},
         "a3f2-b8c1-d4e7-f9a0": {"api_url": "https://shpd.example.com", "api_token": TOKEN},
+        "stara-firma": {"api_url": "https://old.example.com/stara-firma",
+                        "api_token": "shpd_mr_" + "ef01" * 8, "target": "legacy"},
     },
 }
 
@@ -48,8 +50,9 @@ def test_example_lookup_is_valid_but_flags_placeholders() -> None:
     errors, warnings = lookup_problems(json.loads((REPO / "deploy/lookup.example.json").read_text()))
     assert errors == []
     assert warnings == [
-        "data_sources.4l3j-z0bz-kz39-echj.api_token: template placeholder, fill in",
+        "data_sources.a3f2-b8c1-d4e7-f9a0.api_token: template placeholder, fill in",
         "data_sources.firma-xyz.api_token: template placeholder, fill in",
+        "data_sources.stara-firma.api_token: template placeholder, fill in",
     ]
 
 
@@ -99,7 +102,38 @@ def test_config_check_ok(setup: Path, capsys) -> None:
     assert main(["--config", str(setup), "config-check"]) == 0
     out = capsys.readouterr().out
     assert "OK    config" in out
-    assert "OK    lookup" in out and "2 DS" in out
+    assert "OK    lookup" in out and "3 DS: 2 shpd, 1 legacy" in out
+
+
+@pytest.mark.parametrize(("entry", "target"), [
+    ({}, "shpd"),
+    ({"target": "shpd"}, "shpd"),
+    ({"target": "legacy"}, "legacy"),
+])
+def test_lookup_target(tmp_path: Path, entry: dict, target: str) -> None:
+    """Missing target = shpd, the lookups of before #208 U47 stay valid."""
+    doc = {"hosts": ["shipard.email"], "data_sources": {
+        "firma-xyz": {"api_url": "https://x.example.com", "api_token": "t", **entry}}}
+    assert lookup_problems(doc) == ([], [])
+    f = tmp_path / "lookup.json"
+    f.write_text(json.dumps(doc))
+    assert LookupTable(f).resolve("firma-xyz").target == target
+
+
+@pytest.mark.parametrize("value", ["neco", "LEGACY", "", None, 1])
+def test_lookup_unknown_target_is_an_error(value) -> None:
+    errors, _ = lookup_problems({"hosts": ["shipard.email"], "data_sources": {
+        "firma-xyz": {"api_url": "https://x.example.com", "api_token": "t", "target": value}}})
+    assert errors == [f"data_sources.firma-xyz.target: must be one of shpd, legacy (got {value!r})"]
+
+
+def test_config_check_unknown_target_fails(setup: Path, tmp_path: Path, capsys) -> None:
+    doc = json.loads(json.dumps(LOOKUP))
+    doc["data_sources"]["firma-xyz"]["target"] = "neco"
+    (tmp_path / "lookup.json").write_text(json.dumps(doc))
+    assert main(["--config", str(setup), "config-check"]) == 1
+    assert ("FAIL  lookup: data_sources.firma-xyz.target: must be one of shpd, legacy "
+            "(got 'neco')") in capsys.readouterr().out
 
 
 def test_config_check_missing_key_fails_with_path(setup: Path, capsys) -> None:
@@ -181,7 +215,16 @@ def test_show_cli_masks_token(setup: Path, capsys) -> None:
     out = capsys.readouterr().out
     assert "shpd_ak_abcd…" in out
     assert TOKEN not in out
+    assert "target          shpd" in out
     assert "policy verdict  OK" in out
+
+
+def test_show_cli_legacy_target(setup: Path, capsys) -> None:
+    assert main(["--config", str(setup), "lookup", "show", "stara-firma--faktury@shipard.email"]) == 0
+    out = capsys.readouterr().out
+    assert "target          legacy" in out
+    assert "api_url         https://old.example.com/stara-firma" in out
+    assert "shpd_mr_ef01…" in out and "ef01" * 8 not in out
 
 
 # --- stats / status-data ----------------------------------------------------
@@ -216,7 +259,7 @@ def test_status_data(setup: Path, tmp_path: Path, capsys) -> None:
     (tmp_path / "lookup.json.etag").write_text('"abc"\n')
     assert main(["--config", str(setup), "status-data", "--json"]) == 0
     data = json.loads(capsys.readouterr().out)
-    assert data["lookup"]["ds_count"] == 2
+    assert data["lookup"]["ds_count"] == 3
     assert data["lookup"]["hosts"] == ["shipard.email"]
     assert data["lookup"]["etag"] == '"abc"'
     assert data["lookup"]["sync_configured"] is False

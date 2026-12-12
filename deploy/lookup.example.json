@@ -1,25 +1,33 @@
 {
   "_comment": [
-    "api_url is the base URL of the data source on the shpd server.",
-    "The mail-router appends '/api/v1/_mail/incoming' automatically.",
+    "api_url is the base URL of the data source; api_token its mail key.",
+    "target picks the delivery client (shpd:docs/hosting.md §5.3):",
+    "  'shpd' (default when missing) — New Shipard; the router appends",
+    "     '/api/v1/_mail/incoming' to api_url.",
+    "  'legacy' — old Shipard; api_url is the address of the data source",
+    "     there, the router appends '/papi/mailRouter' and sends the raw .eml;",
+    "     api_token is its mail key (shpd-app mail-router-key, shpd_mr_…).",
     "",
-    "Production (host-based routing, via /etc/shipard/domains.json):",
-    "   'api_url': 'https://firma.shipard.cz'",
-    "",
-    "Dev (IP-based routing, DS id is a path segment):",
-    "   'api_url': 'http://10.199.6.215/4l3j-z0bz-kz39-echj'",
+    "Production (host-based routing): 'api_url': 'https://firma-xyz.example.com'",
+    "Dev (DS id is a path segment):   'api_url': 'https://dev.example.com/a3f2-b8c1-d4e7-f9a0'",
     "",
     "Multiple keys in 'data_sources' may point to the same DS (e.g. hash-id + web-id)."
   ],
   "hosts": ["shipard.email"],
   "data_sources": {
-    "4l3j-z0bz-kz39-echj": {
+    "a3f2-b8c1-d4e7-f9a0": {
       "api_url": "https://shpd-server-1.example.com",
       "api_token": "shpd_ak_XXXXXXXXXXXXXXXXXXXX"
     },
     "firma-xyz": {
       "api_url": "https://shpd-server-1.example.com",
-      "api_token": "shpd_ak_XXXXXXXXXXXXXXXXXXXX"
+      "api_token": "shpd_ak_XXXXXXXXXXXXXXXXXXXX",
+      "target": "shpd"
+    },
+    "stara-firma": {
+      "api_url": "https://old-server.example.com/stara-firma",
+      "api_token": "shpd_mr_XXXXXXXXXXXXXXXXXXXX",
+      "target": "legacy"
     }
   }
 }

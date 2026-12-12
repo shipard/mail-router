@@ -5,7 +5,9 @@ The certificate is read with ``openssl x509`` (no extra Python dependency);
 are tested without files. Less than :data:`FAIL_DAYS` to expiry is a
 failure, less than :data:`WARN_DAYS` a warning (certbot renews 30 days
 before), a certificate that does not cover Postfix's ``myhostname`` is a
-warning.
+warning. The advice depends on where the certificate lives: under
+:data:`CERTBOT_DIR` certbot renews it, anywhere else it was deployed by hand
+and is renewed by copying a new one (docs/operations.md → TLS, U52).
 """
 
 from __future__ import annotations
@@ -19,6 +21,8 @@ from pathlib import Path
 
 FAIL_DAYS = 14
 WARN_DAYS = 30
+#: Certificates below this directory are renewed by certbot.
+CERTBOT_DIR = Path("/etc/letsencrypt")
 
 Runner = Callable[..., subprocess.CompletedProcess]
 #: One doctor line: OK / WARN / FAIL and the text.
@@ -72,18 +76,32 @@ def covers(names: list[str], hostname: str) -> bool:
     return False
 
 
-def assess(info: CertInfo, hostname: str | None, now: datetime | None = None) -> list[Finding]:
+def by_certbot(path: Path | None) -> bool:
+    """Is the certificate one certbot renews (a path below /etc/letsencrypt/)?"""
+    return path is None or path.is_relative_to(CERTBOT_DIR)
+
+
+def assess(info: CertInfo, hostname: str | None, now: datetime | None = None,
+           *, path: Path | None = None) -> list[Finding]:
+    """``path`` picks the renewal advice: certbot below :data:`CERTBOT_DIR`
+    (also when unknown), manual renewal anywhere else."""
     now = now or datetime.now(UTC)
     days = (info.not_after - now).total_seconds() / 86400
     until = f"{info.not_after:%Y-%m-%d}"
+    manual = (None if by_certbot(path) else
+              f"renew the certificate and copy it to {path}, then systemctl reload postfix; "
+              "docs/operations.md → TLS (manually deployed certificate)")
     if days < 0:
-        findings = [("FAIL", f"expired on {until} — certbot renew; docs/operations.md → TLS")]
+        findings = [("FAIL", f"expired on {until} — "
+                             + (manual or "certbot renew; docs/operations.md → TLS"))]
     elif days < FAIL_DAYS:
-        findings = [("FAIL", f"expires on {until} ({int(days)} days) — certbot renew is "
-                             "not working; docs/operations.md → TLS")]
+        findings = [("FAIL", f"expires on {until} ({int(days)} days) — "
+                             + (manual or "certbot renew is not working; "
+                                          "docs/operations.md → TLS"))]
     elif days < WARN_DAYS:
-        findings = [("WARN", f"expires on {until} ({int(days)} days) — certbot should "
-                             "have renewed it; systemctl status certbot.timer")]
+        findings = [("WARN", f"expires on {until} ({int(days)} days) — "
+                             + (manual or "certbot should have renewed it; "
+                                          "systemctl status certbot.timer"))]
     else:
         findings = [("OK", f"valid until {until} ({int(days)} days)")]
     if hostname:
@@ -106,4 +124,4 @@ def check(path: Path | None, hostname: str | None, *, run: Runner = subprocess.r
     except CertError as exc:
         return [("FAIL", f"TLS certificate {path}: {exc}")]
     return [(level, f"TLS certificate {path}: {text}") for level, text in
-            assess(info, hostname, now)]
+            assess(info, hostname, now, path=path)]

@@ -21,6 +21,7 @@ kterého je repozitář uspořádaný: `shipard:docs/services.md`.
 | Lookup zdrojů dat `GET /_hosting/mail/lookup` | `shipard:docs/hosting.md` §5.3 |
 | Report do hostingu `POST /_hosting/mail/report` | `shipard:docs/hosting.md` §5.3a |
 | Provoz s hostingem (klíč routeru, lookup-sync) | `shipard:docs/operations/mail-router.md` |
+| Doručení do starého Shipardu `POST /papi/mailRouter` (`target: legacy`) | `shipard-old:modules/wkf/core/docs/mail-router.md` |
 
 ## Rychlá orientace pro správce
 

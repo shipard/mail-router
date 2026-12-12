@@ -117,3 +117,20 @@ def test_daily_counts_unchanged(stores):
     assert rows["firma-xyz"]["ok"] == 1
     assert rows["neznamy"]["reject"] == 1
     assert None not in rows  # defer is not a column of the shell view
+
+
+def test_legacy_deliveries_count_under_the_data_source_key(stores):
+    """#208 U50: the report format does not change — a delivery to the old
+    Shipard counts under its lookup key like any other."""
+    q, j = stores
+    j.write([verdict(NOW, ds_id="stara-firma"), verdict(NOW)])
+    legacy = enqueue(q, "k-legacy", NOW, ds="stara-firma")
+    shpd = enqueue(q, "k-shpd", NOW)
+    q.dequeue_batch(10)
+    q.mark_delivered(legacy, "1060", attempt=Attempt(
+        started_at=NOW, finished_at=NOW, outcome="delivered", status_code=201, target="legacy"))
+    q.mark_delivered(shpd, "MSG-1", attempt=attempt("delivered"))
+    counts = report_counts(q.conn, j.conn, now=NOW)
+    by_key = {r["key"]: r for r in counts["dataSources"]}
+    assert set(by_key) == {"firma-xyz", "stara-firma"}
+    assert by_key["stara-firma"]["accepted"] == by_key["stara-firma"]["delivered"] == 1

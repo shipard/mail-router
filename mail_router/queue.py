@@ -69,6 +69,10 @@ MIGRATIONS: list[Migration] = [
         "CREATE INDEX idx_attempts_queue ON attempts(queue_id)",
         "CREATE INDEX idx_attempts_finished ON attempts(finished_at)",
     ),
+    (
+        # Delivery target of the attempt: shpd | legacy (#208 U49).
+        "ALTER TABLE attempts ADD COLUMN target TEXT",
+    ),
 ]
 
 SCHEMA_VERSION = len(MIGRATIONS)
@@ -103,6 +107,7 @@ def _row_to_attempt(row: sqlite3.Row) -> Attempt:
         status_code=row["status_code"],
         error=row["error"],
         idempotent_replay=bool(row["idempotent_replay"]),
+        target=row["target"],
     )
 
 
@@ -264,12 +269,12 @@ class Queue:
         conn.execute(
             """
             INSERT INTO attempts (queue_id, started_at, finished_at, status_code,
-                                  outcome, error, idempotent_replay)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                                  outcome, error, idempotent_replay, target)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (item_id, _ts(attempt.started_at), _ts(attempt.finished_at),
              attempt.status_code, attempt.outcome, attempt.error,
-             int(attempt.idempotent_replay)),
+             int(attempt.idempotent_replay), attempt.target),
         )
 
     def mark_delivered(

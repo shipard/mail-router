@@ -8,9 +8,11 @@ import signal
 import sys
 from pathlib import Path
 
+import httpx
+
 from . import __version__
 from .alerts import Alerter
-from .client import ShpdClient
+from .client import LegacyClient, ShpdClient
 from .config import DEFAULT_CONFIG_PATH, Config, ConfigError, check
 from .journal import Journal, JournalBuffer
 from .logging_setup import configure as configure_logging
@@ -96,12 +98,14 @@ async def _run_receiver(config: Config) -> int:
 async def _run_worker(config: Config) -> int:
     lookup = LookupTable(config.lookup_file, auto_reload=config.lookup_reload)
     queue = Queue(config.queue_db)
-    client = ShpdClient(timeout=config.worker.http_timeout)
+    # One connection pool for both delivery targets.
+    http = httpx.AsyncClient(timeout=config.worker.http_timeout)
+    clients = {c.target: c for c in (ShpdClient(client=http), LegacyClient(client=http))}
     alerter = Alerter(config.alerts)
     worker = Worker(
         queue=queue,
         lookup=lookup,
-        client=client,
+        clients=clients,
         alerter=alerter,
         config=config.worker,
         queue_size_threshold=config.alerts.queue_size_threshold,
@@ -119,7 +123,7 @@ async def _run_worker(config: Config) -> int:
     try:
         await worker.run_forever()
     finally:
-        await client.close()
+        await http.aclose()
         queue.close()
     return 0
 

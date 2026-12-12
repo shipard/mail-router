@@ -14,6 +14,7 @@ from typing import Any
 from .config import Config
 from .journal import Journal
 from .lookup import lookup_problems
+from .models import TARGET_SHPD, TARGETS
 from .queue import Queue
 
 #: lookup-sync state (U25), in the state directory next to ``queue_db``.
@@ -57,7 +58,7 @@ def read_last_sync_ok(config: Config) -> str | None:
 
 def lookup_file_report(path: Path) -> dict[str, Any]:
     """Validation of the lookup file for ``config-check`` (errors, warnings,
-    hosts, ds_count)."""
+    hosts, ds_count, targets = entries per delivery target)."""
     report: dict[str, Any] = {"path": str(path), "errors": [], "warnings": []}
     try:
         raw = json.loads(path.read_text())
@@ -73,6 +74,10 @@ def lookup_file_report(path: Path) -> dict[str, Any]:
     if not errors:
         report["hosts"] = raw["hosts"]
         report["ds_count"] = len(raw["data_sources"])
+        report["targets"] = {
+            t: sum(1 for e in raw["data_sources"].values() if e.get("target", TARGET_SHPD) == t)
+            for t in TARGETS
+        }
     return report
 
 

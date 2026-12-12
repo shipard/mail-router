@@ -249,7 +249,7 @@ takže `api_url` má být **bez tohoto suffixu**.
 nebo v IP-based dev módu:
 
 ```json
-"api_url": "http://10.0.0.5/4l3j-z0bz-kz39-echj"
+"api_url": "http://10.0.0.5/a3f2-b8c1-d4e7-f9a0"
 ```
 
 Šipka ke shpd routeru určuje DS ID buď z domény (`domains.json`) nebo z
@@ -278,6 +278,44 @@ shpd opakovaně selhává. Problém je na shpd straně, ne v routeru.
 1. Zkontroluj shpd logy (PHP-FPM error log, nginx error log).
 2. Po opravě dej mail z DLQ manuálně zpět do `pending` — viz
    `operations.md#dead-letter-replay`.
+
+## Starý Shipard vrací 401 nebo 404
+
+Platí pro záznamy `"target": "legacy"` (kontrakt
+`shipard-old:modules/wkf/core/docs/mail-router.md`). `trace` i `queue
+show` u pokusu ukážou `→ legacy`, důvod je v `sudo shpd-mail dlq`.
+
+**401 `unauthorized` → DLQ.** Poštovní klíč v `lookup.json` nesedí s tím,
+který drží zdroj dat:
+
+- klíč se mezitím přegeneroval (`shpd-app mail-router-key --rotate`
+  zneplatní předchozí),
+- zdroj dat klíč nemá vůbec, nebo je jeho `config/mailRouter.json`
+  poškozený — `shpd-app mail-router-key --status` v adresáři zdroje dat,
+- v `lookup.json` je klíč jiného zdroje dat nebo překlep
+  (`sudo shpd-mail lookup show <adresa>` ukáže prefix `shpd_mr_…`).
+
+Oprava: nový klíč (`shpd-app mail-router-key --rotate`) do `api_token`,
+pak `sudo shpd-mail queue retry <id>` (nebo `--ds <id>`). Stejná položka
+fronty nese stejný `X-Idempotency-Key`, takže zpráva, která už jednou
+prošla, se nezaloží podruhé.
+
+**404 → DLQ.** Vstup starého Shipardu sám 404 nevrací — neznámá schránka
+tam není chyba. 404 znamená, že `api_url` nevede na zdroj dat: chybí nebo
+přebývá path segment, překlep v adrese, nebo starý Shipard ještě vstup
+`papi/mailRouter` nemá (modul `wkf.core` bez upgradu). `api_url` je adresa
+zdroje dat **bez** `/papi/mailRouter` — router ho přidá:
+
+```bash
+# 401 = adresa i vstup existují (chybí klíč), 404 = špatná adresa
+curl -s -o /dev/null -w '%{http_code}\n' -X POST '<api_url>/papi/mailRouter'
+```
+
+Další kódy starého Shipardu: **400** `bad_request` (chybí
+`X-Idempotency-Key` nebo prázdné tělo — chyba routeru, nahlas ji),
+**413** `too_large` (zpráva nad `post_max_size` serveru),
+**422** `unparseable` (ve zprávě není žádná hlavička), **5xx** — router
+opakuje jako u Nového Shipardu.
 
 ## Služby padají s `ModuleNotFoundError` po upgradu OS
 
@@ -461,7 +499,9 @@ Postupně:
 
 Dedup funguje jen když mail má RFC `Message-ID`. Bez něj každý enqueue vytvoří
 nový řádek (klíč je `nomid-<uuid4>`). Postfix retry ale takto může vyrobit
-duplikát. Řešení (mimo MVP): fallback hash ze `(sender, subject, date,
+duplikát. Starý Shipard (`target: legacy`) dostane `nomid-…` jako
+`X-Idempotency-Key` (je tam povinný) — chrání tedy jen opakování téže
+položky fronty, ne duplikát z Postfixu. Řešení (mimo MVP): fallback hash ze `(sender, subject, date,
 body-prefix)`.
 
 ## Queue roste nekontrolovaně (`pending` stoupá)

@@ -134,9 +134,10 @@ def _enqueue(q: Queue, rcpt: str, *, key: str, qid: str | None, ds: str = "firma
     return item_id
 
 
-def _attempt(outcome: str, status: int | None, error: str | None = None) -> Attempt:
+def _attempt(outcome: str, status: int | None, error: str | None = None,
+             target: str | None = "shpd") -> Attempt:
     return Attempt(started_at=ago(minutes=5), finished_at=ago(minutes=5), outcome=outcome,
-                   status_code=status, error=error)
+                   status_code=status, error=error, target=target)
 
 
 @pytest.fixture
@@ -205,9 +206,37 @@ def test_trace_text(env, transaction, capsys):
     assert "[Postfix 4dQbXh0LkZz1r]" in out
     assert "→ firma-xyz@shipard.email  OK  (data source firma-xyz)" in out
     assert "id in data source: MSG-1" in out
-    assert "HTTP 503  retry  X: down" in out
+    assert "HTTP 503  retry  → shpd  X: down" in out
     assert "REJECT unknown_data_source" in out
     assert "secret" not in out  # never the subject or content (U10, U15)
+
+
+def test_trace_shows_legacy_target(env, capsys):
+    """#208 U49: the attempt says which delivery target took the message;
+    attempts from before the upgrade have none and print as before."""
+    t = ago(minutes=10)
+    write_verdicts(env, verdict(t, "stara-firma@shipard.email", ds_id="stara-firma",
+                                queue_id="4dQbXh0LkZz2s"))
+    q = Queue(env["queue"])
+    item = _enqueue(q, "stara-firma@shipard.email", key="k1", qid="4dQbXh0LkZz2s",
+                    ds="stara-firma", received=t)
+    q.dequeue_batch(10)
+    q.mark_retry(item, attempt_count=1, next_attempt_at=ago(minutes=1), last_error="x",
+                 attempt=_attempt("retry", None, "timeout: slow", target=None))
+    q.dequeue_batch(10)
+    q.mark_delivered(item, "1060", attempt=_attempt("delivered", 201, target="legacy"))
+    q.close()
+
+    [tx] = trace_json(env, capsys, "stara-firma@shipard.email")
+    [d] = tx["deliveries"]
+    assert [a["target"] for a in d["queue"]["attempts"]] == [None, "legacy"]
+    assert run(env, "trace", "stara-firma@shipard.email") == 0
+    out = capsys.readouterr().out
+    assert "id in data source: 1060" in out
+    assert "HTTP 201  delivered  → legacy" in out
+    assert "no response  retry  timeout: slow" in out
+    assert run(env, "queue", "show", str(item)) == 0
+    assert "delivered  → legacy" in capsys.readouterr().out
 
 
 def test_trace_estimate_without_queue_id(env, capsys):
@@ -387,9 +416,10 @@ def test_schema_info(env, capsys):
     data = json.loads(_out(env, capsys, "schema-info", "--json"))
     assert data["queue"]["state"] == "missing" and data["journal"]["state"] == "missing"
     assert not env["queue"].exists()  # read-only: nothing created
-    assert "schema version 2" in _out(env, capsys, "schema-migrate")
+    out = _out(env, capsys, "schema-migrate")
+    assert "queue.db   schema version 3" in out and "journal.db schema version 2" in out
     data = json.loads(_out(env, capsys, "schema-info", "--json"))
-    assert (data["queue"]["state"], data["queue"]["version"]) == ("current", 2)
+    assert (data["queue"]["state"], data["queue"]["version"]) == ("current", 3)
     assert data["journal"]["state"] == "current"
     conn = sqlite3.connect(env["queue"])
     conn.execute("PRAGMA user_version=9")

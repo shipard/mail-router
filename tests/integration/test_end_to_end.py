@@ -81,7 +81,7 @@ async def pipeline(tmp_path: Path):
     worker = Worker(
         queue=queue,
         lookup=lookup,
-        client=shpd_client,
+        clients={"shpd": shpd_client},
         alerter=Alerter(AlertsConfig(enabled=False)),
         config=WorkerConfig(poll_interval=0.01, batch_size=10, max_attempts=4,
                             http_timeout=5.0, backoff=[0, 60, 300, 1800]),

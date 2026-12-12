@@ -22,6 +22,7 @@ Kontrakty žijí **v hlavním repu**, tady se nekopírují a nemění:
 | Lookup zdrojů dat | `shipard:docs/hosting.md` §5.3 | `GET /_hosting/mail/lookup` (klíč routeru `shpd_hk_`, ETag) → tvar `lookup.json` |
 | Report do hostingu | `shipard:docs/hosting.md` §5.3a | `POST /_hosting/mail/report` (klíč routeru): stav a denní počty za 7 dní, bez osobních údajů |
 | Provoz s hostingem | `shipard:docs/operations/mail-router.md` | řádek routeru, klíč, lookup-sync, backfill tokenů |
+| Doručení do starého Shipardu | `shipard-old:modules/wkf/core/docs/mail-router.md` (repo `shipard/shipard-old`, větev `devel`) | `POST /papi/mailRouter?subAddress=`, surové `.eml`, poštovní klíč `shpd_mr_`, odpovědi jako Nový Shipard |
 | Standard komponenty | `shipard:docs/services.md` | struktura repa, CLI, config, systemd, verze, testy |
 
 - **Změna kontraktu = nejdřív v hlavním repu**, pak klient tady
@@ -68,7 +69,8 @@ mail_router/
 ├── rspamd.py        # soubory /etc/rspamd/local.d/ z repa, historie rspamd pro trace
 ├── tls.py, dns.py   # doctor: certifikát Postfixu (openssl), MX a PTR (dig)
 ├── parser.py        # MIME → ParsedEmail
-├── client.py        # HTTP klient /_mail/incoming
+├── client.py        # HTTP klienti: ShpdClient (/_mail/incoming), LegacyClient
+│                    #   (starý Shipard /papi/mailRouter); výběr podle lookupu (target)
 ├── alerts.py        # e-mailová upozornění s throttlingem
 ├── config.py        # config.yaml → validace (jediná) → dataclassy
 ├── cli.py           # entry pointy procesů
@@ -183,4 +185,5 @@ Konkrétní adresy strojů a id zdrojů dat do commitovaných souborů nepiš.
    (hotovo)
 4. ~~`tasks/antispam-postfix.md` — antispam, antivir a správa Postfixu (D7, D15–D22)~~
    (hotovo; nasazení s doménou `shpd.cz` zbývá — člověk s chatem)
-5. doručení do starého Shipardu (D6)
+5. ~~`tasks/legacy-delivery.md` — doručení do starého Shipardu (D6, D23–D29)~~
+   (hotovo; záznamy `legacy` z hostingu čekají na evidenci starých zdrojů dat, D28)

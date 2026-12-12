@@ -6,8 +6,9 @@ import pytest
 
 from mail_router import journal, queue
 from mail_router.journal import Journal
+from mail_router.models import Attempt
 from mail_router.queue import Queue
-from mail_router.schema import SchemaTooNew, inspect
+from mail_router.schema import SchemaTooNew, connect, inspect, migrate
 
 # The queue schema exactly as releases before #208 etapa 2 created it
 # (executescript, no user_version).
@@ -81,10 +82,10 @@ def _version(path: Path) -> int:
 def test_fresh_queue_gets_current_version(tmp_path: Path):
     q = Queue(tmp_path / "q.db")
     q.close()
-    assert _version(tmp_path / "q.db") == queue.SCHEMA_VERSION == 2
+    assert _version(tmp_path / "q.db") == queue.SCHEMA_VERSION == 3
     assert {"message_id", "size", "postfix_queue_id", "picked_at",
             "content_pruned_at"} <= _columns(tmp_path / "q.db", "queue")
-    assert "outcome" in _columns(tmp_path / "q.db", "attempts")
+    assert {"outcome", "target"} <= _columns(tmp_path / "q.db", "attempts")
 
 
 def test_v1_queue_is_migrated_with_data_kept(tmp_path: Path):
@@ -96,7 +97,7 @@ def test_v1_queue_is_migrated_with_data_kept(tmp_path: Path):
     items = list(q.iter_all())
     q.close()
 
-    assert _version(path) == 2
+    assert _version(path) == queue.SCHEMA_VERSION
     assert [(i.idempotency_key, i.state, i.raw_eml, i.attempt_count) for i in items] == [
         ("k1", "pending", b"eml-1", 0),
         ("k2", "dead_letter", b"eml-2", 4),
@@ -123,7 +124,7 @@ def test_second_open_changes_nothing(tmp_path: Path):
     schema_after = conn.execute("SELECT sql FROM sqlite_master ORDER BY name").fetchall()
     conn.close()
     assert schema_before == schema_after
-    assert _version(path) == 2
+    assert _version(path) == queue.SCHEMA_VERSION
 
 
 def _open_queue(path: str, barrier) -> None:  # runs in a child process
@@ -142,10 +143,36 @@ def test_concurrent_open_from_two_processes(tmp_path: Path):
     for p in procs:
         p.join(timeout=60)
     assert [p.exitcode for p in procs] == [0, 0, 0]
-    assert _version(path) == 2
+    assert _version(path) == queue.SCHEMA_VERSION
     q = Queue(path)
     assert len(list(q.iter_all())) == 2
     q.close()
+
+
+def test_v2_queue_gets_attempt_target_with_history_kept(tmp_path: Path):
+    """Version 3 (#208 U49) adds attempts.target; older attempts read as None."""
+    path = tmp_path / "q.db"
+    conn = connect(path)
+    migrate(conn, queue.MIGRATIONS[:2], name="queue.db")
+    conn.execute("INSERT INTO queue (sender_email, recipient_email, ds_id, idempotency_key,"
+                 " raw_eml, state) VALUES ('a@x', 'firma-xyz@shipard.email', 'firma-xyz',"
+                 " 'k1', x'00', 'delivered')")
+    conn.execute("INSERT INTO attempts (queue_id, started_at, finished_at, status_code,"
+                 " outcome) VALUES (1, '2026-12-01 10:00:00', '2026-12-01 10:00:01', 201,"
+                 " 'delivered')")
+    conn.commit()
+    conn.close()
+    assert _version(path) == 2
+
+    q = Queue(path)
+    [old] = q.attempts(1)
+    q.mark_delivered(1, "1060", attempt=Attempt(
+        started_at=old.started_at, finished_at=old.finished_at, outcome="delivered",
+        status_code=201, target="legacy"))
+    targets = [(a.status_code, a.target) for a in q.attempts(1)]
+    q.close()
+    assert _version(path) == 3
+    assert targets == [(201, None), (201, "legacy")]
 
 
 def test_newer_database_is_refused(tmp_path: Path):

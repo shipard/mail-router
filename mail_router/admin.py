@@ -99,7 +99,9 @@ def cmd_config_check(args: argparse.Namespace) -> int:
         if not part["errors"]:
             extra = ""
             if name == "lookup":
-                extra = f" ({part['ds_count']} DS, hosts: {', '.join(part['hosts']) or '-'})"
+                targets = ", ".join(f"{n} {t}" for t, n in part["targets"].items() if n)
+                extra = (f" ({part['ds_count']} DS: {targets or '-'}; "
+                         f"hosts: {', '.join(part['hosts']) or '-'})")
             print(f"OK    {name} {part['path']}{extra}")
     return 0 if ok else 1
 
@@ -197,6 +199,7 @@ def explain_address(address: str, lookup: LookupTable) -> dict[str, Any]:
         "ds_id": parsed.ds_id if parsed else None,
         "mailbox": parsed.mailbox if parsed else None,
         "ds_found": ds is not None,
+        "target": ds.target if ds else None,
         "api_url": ds.api_url if ds else None,
         "api_token": mask_token(ds.api_token) if ds else None,
         "verdict": verdict.action,
@@ -226,6 +229,7 @@ def cmd_lookup_show(args: argparse.Namespace) -> int:
         print(f"data source     {info['ds_id']} (in lookup: {yn(info['ds_found'])})")
         print(f"mailbox         {info['mailbox'] or '-'}")
     if info["ds_found"]:
+        print(f"target          {info['target']}")
         print(f"api_url         {info['api_url']}")
         print(f"api_token       {info['api_token']}")
     reason = f" ({info['reason']})" if info["reason"] else ""
@@ -398,7 +402,7 @@ def cmd_queue_show(args: argparse.Namespace) -> int:
     data["attempts"] = [
         {"started_at": a.started_at.isoformat(), "finished_at": a.finished_at.isoformat(),
          "status_code": a.status_code, "outcome": a.outcome, "error": a.error,
-         "idempotent_replay": a.idempotent_replay}
+         "idempotent_replay": a.idempotent_replay, "target": a.target}
         for a in attempts
     ]
     if args.json:
@@ -418,8 +422,9 @@ def cmd_queue_show(args: argparse.Namespace) -> int:
         status = f"HTTP {a.status_code}" if a.status_code else "no response"
         took = (a.finished_at - a.started_at).total_seconds()
         replay = "  (idempotent replay)" if a.idempotent_replay else ""
+        target = f"  → {a.target}" if a.target else ""
         print(f"attempt {_fmt_ts(a.started_at)}  {took:>5.1f} s  {status:<11}  {a.outcome}"
-              + (f"  {a.error}" if a.error else "") + replay)
+              + target + (f"  {a.error}" if a.error else "") + replay)
     return 0
 
 

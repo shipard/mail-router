@@ -196,6 +196,7 @@ def _queue_dict(row: sqlite3.Row, attempts: list[sqlite3.Row]) -> dict[str, Any]
                 "outcome": a["outcome"],
                 "error": a["error"],
                 "idempotent_replay": bool(a["idempotent_replay"]),
+                "target": a["target"],
             }
             for a in attempts
         ],
@@ -574,8 +575,10 @@ def _format_delivery(d: Delivery) -> list[str]:
     for a in q["attempts"]:
         status = f"HTTP {a['status_code']}" if a["status_code"] else "no response"
         replay = "  (idempotent replay)" if a["idempotent_replay"] else ""
+        target = f"  → {a['target']}" if a["target"] else ""
         err = f"  {a['error']}" if a["error"] and a["outcome"] != "delivered" else ""
-        out.append(f"      attempt {_hm(a['started_at'])}  {status}  {a['outcome']}{err}{replay}")
+        out.append(f"      attempt {_hm(a['started_at'])}  {status}  {a['outcome']}"
+                   f"{target}{err}{replay}")
     if q["state"] == "pending" and q["last_error"] and not q["attempts"]:
         out.append(f"      last error: {q['last_error']}")
     if d.link == "estimate":

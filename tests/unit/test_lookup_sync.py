@@ -108,6 +108,8 @@ def test_missing_required_keys_keeps_existing_file(tmp_path: Path) -> None:
         {"hosts": [], "data_sources": {"x": {"api_url": "https://x"}}},          # missing api_token
         {"hosts": [], "data_sources": {"x": {"api_url": "", "api_token": "t"}}},  # empty api_url
         {"hosts": [], "data_sources": ["not", "a", "dict"]},
+        {"hosts": [], "data_sources": {"x": {"api_url": "https://x", "api_token": "t",
+                                             "target": "neco"}}},  # unknown target (U47)
         ["not", "an", "object"],
     ]
     for payload in bad_payloads:

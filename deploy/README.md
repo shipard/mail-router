@@ -292,6 +292,12 @@ když verze sedí, ale balíček nejde importovat, jen ho doinstaluje. Pak
 žádné nové commity nejsou. `--dry-run` opravu jen vypíše. `install`
 venv opraví stejně, jen bez restartu.
 
+**Upgrade na 0.5.0 (doručení do starého Shipardu):** migrace `queue.db`
+na verzi 3 (`attempts.target`) — návrat na starší verzi kódu pak procesy
+odmítnou (`schema_too_new`). Lookup beze změny platí dál (chybějící
+`target` = Nový Shipard); záznamy `"target": "legacy"` viz
+`docs/operations.md` → Zdroj dat starého Shipardu.
+
 `upgrade` nesahá na mounty, `/etc/shipard-mail-router/` ani `main.cf`
 Postfixu (to dělá jen `postfix apply`). Nová
 volba configu se v šabloně objeví, ale do existujícího configu ji musí

@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from mail_router.alerts import Alerter
-from mail_router.client import ShpdClient
+from mail_router.client import LegacyClient, ShpdClient
 from mail_router.config import AlertsConfig, WorkerConfig
 from mail_router.lookup import LookupTable
 from mail_router.queue import Queue
@@ -20,15 +20,19 @@ async def ctx(tmp_path: Path):
     lookup_file.write_text(json.dumps({
         "hosts": ["shipard.email"],
         "data_sources": {
-            "firma-xyz": {"api_url": "https://shpd.example.com", "api_token": "tok"}
+            "firma-xyz": {"api_url": "https://shpd.example.com", "api_token": "tok"},
+            "stara-firma": {"api_url": "https://old.example.com/stara-firma",
+                            "api_token": "shpd_mr_tok", "target": "legacy"},
         },
     }))
     lookup = LookupTable(lookup_file)
     queue = Queue(tmp_path / "q.db")
 
     responses: list[httpx.Response] = []
+    requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
         if not responses:
             return httpx.Response(500)
         return responses.pop(0)
@@ -36,31 +40,33 @@ async def ctx(tmp_path: Path):
     transport = httpx.MockTransport(handler)
     httpx_client = httpx.AsyncClient(transport=transport, timeout=5.0)
     client = ShpdClient(client=httpx_client)
+    legacy = LegacyClient(client=httpx_client)
 
     alerter = Alerter(AlertsConfig(enabled=False))
 
     worker = Worker(
         queue=queue,
         lookup=lookup,
-        client=client,
+        clients={"shpd": client, "legacy": legacy},
         alerter=alerter,
         config=WorkerConfig(poll_interval=0.01, batch_size=10, max_attempts=4,
                             http_timeout=5.0, backoff=[0, 60, 300, 1800]),
         queue_size_threshold=100,
     )
 
-    def enqueue(key: str = "k1") -> int:
+    def enqueue(key: str = "k1", ds_id: str = "firma-xyz", mailbox: str | None = None) -> int:
         item_id, _ = queue.enqueue(
             sender_email="alice@example.com",
-            recipient_email="firma-xyz@shipard.email",
-            ds_id="firma-xyz",
-            mailbox=None,
+            recipient_email=f"{ds_id}@shipard.email",
+            ds_id=ds_id,
+            mailbox=mailbox,
             idempotency_key=key,
             raw_eml=b"From: alice@example.com\r\nTo: firma-xyz@shipard.email\r\nMessage-ID: <m@x>\r\nDate: Mon, 18 Apr 2026 14:32:00 +0200\r\nSubject: t\r\n\r\nbody",
         )
         return item_id
 
-    yield {"queue": queue, "worker": worker, "enqueue": enqueue, "responses": responses, "client": client}
+    yield {"queue": queue, "worker": worker, "enqueue": enqueue, "responses": responses,
+           "requests": requests, "client": client}
 
     await client.close()
     queue.close()
@@ -226,3 +232,59 @@ async def test_history_worker_restart(ctx):
     await ctx["worker"].run_forever()  # requeues on start, then stops
     assert _history(ctx, item_id)[0] == ("retry", None, False)
     assert ctx["queue"].attempts(item_id)[0].error == "worker restart"
+
+
+# --- delivery target (#208 U49) -----------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_client_chosen_by_lookup_target(ctx):
+    """One worker, two targets: the lookup entry decides where the message goes,
+    the history and the journal record which target took it."""
+    shpd_id = ctx["enqueue"]("k-shpd")
+    legacy_id = ctx["enqueue"]("k-legacy", ds_id="stara-firma", mailbox="faktury")
+    ctx["responses"] += [
+        httpx.Response(201, json={"success": True, "data": {
+            "ndx": 1, "message_id": "MSG-1", "idempotent_replay": False}}),
+        httpx.Response(201, json={"success": True, "data": {
+            "message_id": 1060, "idempotent_replay": False}}),
+    ]
+    await ctx["worker"].tick()
+
+    shpd_req, legacy_req = ctx["requests"]
+    assert shpd_req.url.path == "/api/v1/_mail/incoming"
+    assert legacy_req.url.path == "/stara-firma/papi/mailRouter"
+    assert legacy_req.url.params["subAddress"] == "faktury"
+    assert legacy_req.headers["Authorization"] == "Bearer shpd_mr_tok"
+    assert legacy_req.headers["Content-Type"] == "message/rfc822"
+
+    assert ctx["queue"].get(shpd_id).delivered_message_id == "MSG-1"
+    assert ctx["queue"].get(legacy_id).delivered_message_id == "1060"
+    assert [a.target for a in ctx["queue"].attempts(shpd_id)] == ["shpd"]
+    assert [a.target for a in ctx["queue"].attempts(legacy_id)] == ["legacy"]
+
+
+@pytest.mark.asyncio
+async def test_message_without_message_id_keeps_its_key_for_legacy(ctx):
+    """The old Shipard requires X-Idempotency-Key; shpd gets none (contract 4.1)."""
+    ctx["enqueue"]("nomid-0123abcd", ds_id="stara-firma")
+    ctx["enqueue"]("nomid-4567cdef")
+    ctx["responses"] += [httpx.Response(201, json={"success": True, "data": {
+        "message_id": 1, "idempotent_replay": False}})] * 2
+    await ctx["worker"].tick()
+    legacy_req, shpd_req = ctx["requests"]
+    assert legacy_req.headers["X-Idempotency-Key"] == "nomid-0123abcd"
+    assert "X-Idempotency-Key" not in shpd_req.headers
+
+
+@pytest.mark.asyncio
+async def test_legacy_401_dead_letter(ctx):
+    item_id = ctx["enqueue"]("k1", ds_id="stara-firma")
+    ctx["responses"].append(httpx.Response(401, json={
+        "success": False, "error": {"code": "unauthorized", "message": "bad key"}}))
+    await ctx["worker"].tick()
+    item = ctx["queue"].get(item_id)
+    assert item.state == "dead_letter"
+    assert "HTTP 401" in item.dead_letter_reason
+    [attempt] = ctx["queue"].attempts(item_id)
+    assert (attempt.outcome, attempt.status_code, attempt.target) == ("dead_letter", 401, "legacy")

@@ -234,7 +234,10 @@ být, jen dokud v `config.yaml` cesty nejsou.
 
 `doctor` čte certifikát (první v souboru, tedy certifikát stroje, ne
 mezilehlý): po konci platnosti a méně než 14 dní do konce je FAIL, méně
-než 30 dní WARN, certifikát, který nepokryje `myhostname`, WARN.
+než 30 dní WARN, certifikát, který nepokryje `myhostname`, WARN. Radu
+k obnově volí podle cesty: certifikát pod `/etc/letsencrypt/` obnovuje
+certbot, jinde jde o certifikát nasazený ručně a `doctor` radí „renew the
+certificate and copy it to <cesta>, then systemctl reload postfix“.
 
 #### Certbot na routeru
 
@@ -286,8 +289,8 @@ a `sudo shpd-mail postfix apply`. Obnova je ruční: nové soubory na tatáž
 místa a `sudo systemctl reload postfix` (cesty se nemění, `apply` není
 potřeba). Kopie musí být **aktuální** certifikát — `doctor` ukáže konec
 platnosti hned po nasazení. Upozornění 30 a 14 dní před koncem
-platnosti je tu jediná připomínka obnovy; texty `doctor` dnes radí
-certbot, u ručního certifikátu je čti jako „obnov a nakopíruj“.
+platnosti je tu jediná připomínka obnovy; u cesty mimo
+`/etc/letsencrypt/` `doctor` radí ruční obnovu, ne certbot.
 
 ### DNS
 
@@ -473,13 +476,52 @@ Lookup tabulka podporuje více klíčů pro jeden DS. Při přidání:
 
 ```json
 "data_sources": {
-  "4l3j-z0bz-kz39-echj": { "api_url": "...", "api_token": "..." },
+  "a3f2-b8c1-d4e7-f9a0": { "api_url": "...", "api_token": "..." },
   "firma-xyz":           { "api_url": "...", "api_token": "..." }
 }
 ```
 
 Oba klíče směřují na stejný DS — router nerozlišuje. Pro přejmenování stačí
 přidat nový klíč a nechat starý ještě chvíli aktivní, po přechodu odstranit.
+
+Záznam smí nést `target` — kam a jak se pošta doručí
+(`shpd:docs/hosting.md` §5.3, [architektura](architecture.md#cíle-doručení-208-d23d29)):
+`"shpd"` (Nový Shipard, platí i když pole chybí) nebo `"legacy"` (starý
+Shipard). Jiná hodnota je chyba celého lookupu: `config-check` skončí FAIL
+a lookup-sync takový lookup nezapíše.
+
+### Zdroj dat starého Shipardu (`target: legacy`)
+
+Hosting záznamy `legacy` zatím neposílá (čeká na evidenci starých zdrojů
+dat, #208 D28), takže jdou jen do ručně spravovaného `lookup.json` — na
+routeru s lookup-syncem by je další sync přepsal.
+
+1. **Ve starém Shipardu**, v adresáři zdroje dat, vyrob poštovní klíč:
+   `shpd-app mail-router-key` (vypíše ho jednou, tvar `shpd_mr_…`; zdroj
+   dat drží jen hash). Existující klíč přepíše jen `--rotate` — starý tím
+   přestane platit; `--status` řekne, jestli klíč existuje.
+2. **Na routeru** přidej záznam; `api_url` je adresa zdroje dat ve starém
+   systému (`urlApp`), router k ní přidá `/papi/mailRouter`:
+
+   ```json
+   "stara-firma": {
+     "api_url": "https://stara-firma.example.com",
+     "api_token": "shpd_mr_…",
+     "target": "legacy"
+   }
+   ```
+
+3. Ověř a pošli zkušební zprávu:
+
+   ```bash
+   sudo shpd-mail config-check        # OK lookup (… DS: N shpd, 1 legacy …)
+   sudo shpd-mail lookup show stara-firma--faktury@shipard.email   # target legacy
+   sudo shpd-mail trace stara-firma --since 1h   # pokus „HTTP 201 delivered → legacy“
+   ```
+
+Schránka (část za `+` / `--`) jde do starého systému jako `subAddress`
+beze změny; neznámá schránka tam není chyba, zpráva skončí ve výchozí
+sekci. Chyby: [troubleshooting](troubleshooting.md#starý-shipard-vrací-401-nebo-404).
 
 Změny se načtou automaticky (mtime watch), bez restartu. Kontrola obsahu
 a směrování:
@@ -677,8 +719,10 @@ Klíčové eventy (hledej `msg=...`):
 | `mail_enqueued`    | Přijato LMTP, zapsáno do queue.                             |
 | `mail_duplicate`   | Přišlo znovu, idempotency zabránilo duplikátu.              |
 | `processing`       | Worker začal zpracovávat.                                   |
-| `delivered`        | Úspěch — shpd vrátil 201.                                   |
-| `retry_scheduled`  | shpd 5xx, zařadí se za N minut zpět.                        |
+| `delivered`        | Úspěch — zdroj dat vrátil 201 (`target` = `shpd` / `legacy`, `message_id`, `replay`). |
+| `retry_scheduled`  | 5xx, timeout nebo síť, zařadí se za N minut zpět.           |
+| `shpd_timeout`, `shpd_http_error` | Nový Shipard neodpověděl v `http_timeout` / síťová chyba (`ds_id`, `err`) — retry. |
+| `legacy_timeout`, `legacy_http_error` | Totéž pro starý Shipard (`target: legacy`). |
 | `dead_letter`      | Překročen max_attempts nebo 4xx.                            |
 | `policy_verdict`   | Verdikt RCPT: `reject` a `defer` na INFO (s `reason`, `recipient`, `sender`, `client_address`), `ok` jen na DEBUG. Úplný záznam je v `journal.db` (`trace`). |
 | `policy_handler_error` | Výjimka při vyhodnocení — Postfix dostal `DEFER_IF_PERMIT`. |

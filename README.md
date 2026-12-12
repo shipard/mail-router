@@ -3,9 +3,11 @@
 Mail-router pro [Shipard](https://shipard.com). Přijímá poštu pro zdroje
 dat (`<zdroj dat>[+|--<schránka>]@<doména>`) z Postfixu přes LMTP,
 příjemce ověřuje proti lookup tabulce (policy server) a zprávy doručuje
-do zdrojů dat přes HTTP API (`POST /api/v1/_mail/incoming`). Mezi příjmem
-a doručením stojí SQLite fronta s retry a dead letterem — výpadek serveru
-poštu neztratí.
+do zdrojů dat přes HTTP API — Nového Shipardu (`POST
+/api/v1/_mail/incoming`) nebo starého Shipardu (`POST /papi/mailRouter`,
+surové `.eml`); kam která adresa patří, říká `target` v lookupu. Mezi
+příjmem a doručením stojí SQLite fronta s retry a dead letterem — výpadek
+serveru poštu neztratí.
 
 ```
 Internet → Postfix(:25)
@@ -16,7 +18,8 @@ Internet → Postfix(:25)
                                        queue.db ←─────┘
                                          │
                                          ↓ poll
-                                       worker ──HTTP──→ shpd
+                                       worker ──HTTP──→ shpd (target: shpd)
+                                              └─HTTP──→ starý Shipard (target: legacy)
 ```
 
 ## Instalace

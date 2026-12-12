@@ -29,6 +29,39 @@ def test_expired_says_so():
     assert "expired on 2026-12-10" in tls.assess(cert(-1), None, NOW)[0][1]
 
 
+LE = Path("/etc/letsencrypt/live/mx.example.org/fullchain.pem")
+MANUAL = Path("/etc/ssl/shpd/example.org/fullchain.pem")
+
+
+@pytest.mark.parametrize("days", [-1, 13, 29])
+def test_advice_certbot_below_letsencrypt(days):
+    """#208 U52: certbot renews what lives below /etc/letsencrypt/."""
+    for path in (LE, None):
+        text = tls.assess(cert(days), None, NOW, path=path)[0][1]
+        assert "certbot" in text and "copy it to" not in text
+
+
+@pytest.mark.parametrize("days", [-1, 13, 29])
+def test_advice_manual_renewal_elsewhere(days):
+    """A certificate deployed by hand: renew and copy, never certbot."""
+    level, text = tls.assess(cert(days), None, NOW, path=MANUAL)[0]
+    assert level in ("WARN", "FAIL")
+    assert "certbot" not in text
+    assert f"renew the certificate and copy it to {MANUAL}, then systemctl reload postfix" in text
+    assert "docs/operations.md → TLS" in text
+
+
+def test_advice_not_given_while_valid():
+    assert tls.assess(cert(90), None, NOW, path=MANUAL) == [
+        ("OK", "valid until 2027-03-11 (90 days)")]
+
+
+def test_letsencrypt_lookalike_is_manual():
+    assert tls.by_certbot(Path("/etc/letsencrypt/live/x/fullchain.pem"))
+    assert not tls.by_certbot(Path("/etc/letsencrypt-copy/fullchain.pem"))
+    assert not tls.by_certbot(MANUAL)
+
+
 @pytest.mark.parametrize(("names", "host", "covered"), [
     (["mx.example.org"], "MX.example.org", True),
     (["*.example.org"], "mx.example.org", True),
@@ -69,6 +102,7 @@ def test_real_certificate(tmp_path: Path):
                     "-keyout", str(key), "-out", str(crt)], check=True, capture_output=True)
     findings = tls.check(crt, "other.example.org")
     assert [f[0] for f in findings] == ["FAIL", "WARN"]
+    assert f"copy it to {crt}" in findings[0][1]  # not below /etc/letsencrypt/
     assert "(9 days)" in findings[0][1] or "(10 days)" in findings[0][1]
     assert tls.check(crt, "mx.example.org")[1][0] == "OK"
 

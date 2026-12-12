@@ -6,7 +6,7 @@ import threading
 from pathlib import Path
 
 from .address import is_valid_ds_id
-from .models import DsConfig
+from .models import TARGET_SHPD, TARGETS, DsConfig
 
 log = logging.getLogger(__name__)
 
@@ -55,6 +55,10 @@ def lookup_problems(payload: object) -> tuple[list[str], list[str]]:
         token = entry.get("api_token")
         if isinstance(token, str) and "XXXX" in token:
             warnings.append(f"data_sources.{key}.api_token: template placeholder, fill in")
+        target = entry.get("target", TARGET_SHPD)
+        if target not in TARGETS:
+            errors.append(f"data_sources.{key}.target: must be one of "
+                          f"{', '.join(TARGETS)} (got {target!r})")
         url = entry.get("api_url")
         if isinstance(url, str) and url.strip() and not url.startswith(("https://", "http://")):
             warnings.append(f"data_sources.{key}.api_url: not an http(s) URL")
@@ -138,6 +142,7 @@ class LookupTable:
                 ds_id=key.lower(),
                 api_url=entry["api_url"].rstrip("/"),
                 api_token=entry["api_token"],
+                target=entry.get("target", TARGET_SHPD),
             )
         self._hosts = hosts
         self._data_sources = data

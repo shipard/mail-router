@@ -3,10 +3,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 
 from .alerts import Alerter
-from .client import DeliveryResult, ShpdClient
+from .client import DeliveryClient, DeliveryResult
 from .config import WorkerConfig
 from .lookup import LookupTable
 from .models import Attempt, QueueItem
@@ -17,21 +18,25 @@ log = logging.getLogger(__name__)
 
 
 class Worker:
-    """Polls the SQLite queue, posts to shpd, retries with backoff."""
+    """Polls the SQLite queue, posts to the data source, retries with backoff.
+
+    ``clients`` holds one client per delivery target (``DsConfig.target``:
+    shpd, legacy); the lookup entry picks it in :meth:`_process`.
+    """
 
     def __init__(
         self,
         *,
         queue: Queue,
         lookup: LookupTable,
-        client: ShpdClient,
+        clients: Mapping[str, DeliveryClient],
         alerter: Alerter,
         config: WorkerConfig,
         queue_size_threshold: int,
     ) -> None:
         self._queue = queue
         self._lookup = lookup
-        self._client = client
+        self._clients = dict(clients)
         self._alerter = alerter
         self._config = config
         self._queue_size_threshold = queue_size_threshold
@@ -83,8 +88,13 @@ class Worker:
             self._dead_letter(item, f"parse_error: {exc}")
             return
 
+        client = self._clients.get(ds_config.target)
+        if client is None:  # lookup validation knows every target; guard only
+            self._dead_letter(item, f"no client for delivery target {ds_config.target}")
+            return
+
         started_at = datetime.now(UTC)
-        result = await self._client.send(
+        result = await client.send(
             ds_config=ds_config,
             mailbox=item.mailbox,
             received_at_fallback=item.received_at.astimezone(UTC)
@@ -92,11 +102,11 @@ class Worker:
                 else item.received_at.replace(tzinfo=UTC),
             parsed=parsed,
             raw_eml=item.raw_eml,
-            idempotency_key=item.idempotency_key if not item.idempotency_key.startswith("nomid-") else None,
+            idempotency_key=item.idempotency_key,
         )
 
         def attempt(outcome: str) -> Attempt:
-            return _attempt(started_at, result, outcome)
+            return _attempt(started_at, result, outcome, client.target)
 
         if result.success:
             self._queue.mark_delivered(item.id, result.message_id, attempt=attempt("delivered"))
@@ -105,6 +115,7 @@ class Worker:
                 extra={
                     "id": item.id,
                     "ds_id": item.ds_id,
+                    "target": client.target,
                     "message_id": result.message_id,
                     "replay": result.idempotent_replay,
                 },
@@ -179,7 +190,8 @@ class Worker:
             )
 
 
-def _attempt(started_at: datetime, result: DeliveryResult, outcome: str) -> Attempt:
+def _attempt(started_at: datetime, result: DeliveryResult, outcome: str,
+             target: str) -> Attempt:
     return Attempt(
         started_at=started_at,
         finished_at=datetime.now(UTC),
@@ -188,4 +200,5 @@ def _attempt(started_at: datetime, result: DeliveryResult, outcome: str) -> Atte
         status_code=result.status_code or None,
         error=result.error,
         idempotent_replay=result.idempotent_replay,
+        target=target,
     )

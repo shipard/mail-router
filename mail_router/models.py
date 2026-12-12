@@ -11,11 +11,18 @@ class ParsedAddress:
     domain: str
 
 
+#: Delivery targets of a lookup entry (``target``, shpd:docs/hosting.md §5.3).
+TARGET_SHPD = "shpd"      # New Shipard, POST /api/v1/_mail/incoming
+TARGET_LEGACY = "legacy"  # old Shipard, raw .eml to POST /papi/mailRouter
+TARGETS = (TARGET_SHPD, TARGET_LEGACY)
+
+
 @dataclass(frozen=True)
 class DsConfig:
     ds_id: str
     api_url: str
     api_token: str
+    target: str = TARGET_SHPD
 
 
 @dataclass
@@ -53,6 +60,9 @@ class Attempt:
     status_code: int | None = None
     error: str | None = None
     idempotent_replay: bool = False
+    # Schema version 3 (#208 U49); None on rows written before the upgrade
+    # and on attempts without an API call (worker restart).
+    target: str | None = None
 
 
 @dataclass
