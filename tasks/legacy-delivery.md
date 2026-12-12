@@ -1,6 +1,6 @@
 # Doručení do starého Shipardu (#208 etapa 5)
 
-**Stav:** naplánováno
+**Stav:** hotovo — 2026-12-12, #208 D23–D29 (U47–U53), ověřeno na testovacím serveru proti starému Shipardu
 
 Rozhodnutí #208 D23–D29 (komentář 2026-12-12), navazuje na D6 a #191 D11.
 Krok 3 z D29: kontrakty jsou hotové, endpoint ve starém Shipardu dělá
@@ -60,19 +60,68 @@ retry, dead letter, alerty a report zůstávají společné.
 
 ## Hotovo když
 
-- [ ] Unit testy: lookup s `target` (chybí / `shpd` / `legacy` / jiná
+- [x] Unit testy: lookup s `target` (chybí / `shpd` / `legacy` / jiná
       hodnota = chyba), výběr klienta, požadavek klienta starého Shipardu
       (cesta, parametr, hlavičky, tělo), vyhodnocení odpovědí 201 / replay
       / 401 / 413 / 422 / 5xx / timeout.
-- [ ] Na testovacím serveru s ručním `lookup.json`: záznam `legacy` pro
+- [x] Na testovacím serveru s ručním `lookup.json`: záznam `legacy` pro
       testovací zdroj dat starého Shipardu (`CLAUDE.local.md`), zpráva
       bez schránky a se schránkou doručena (201, `trace` ukáže
       `legacy` a `message_id`), opakované odeslání téže položky fronty
       (`queue retry`) → `idempotent_replay`, špatný klíč → dead letter
       s 401. Záznam `shpd` vedle toho dál doručuje do Nového Shipardu.
-- [ ] `lookup.json` s `"target": "neco"` → `config-check` chyba,
+- [x] `lookup.json` s `"target": "neco"` → `config-check` chyba,
       lookup-sync ho nezapíše.
-- [ ] `doctor` u certifikátu mimo `/etc/letsencrypt/` radí ruční obnovu.
-- [ ] `pytest`, `ruff`, `shellcheck` zelené; verze 0.5.0; commit česky
+- [x] `doctor` u certifikátu mimo `/etc/letsencrypt/` radí ruční obnovu.
+- [x] `pytest`, `ruff`, `shellcheck` zelené; verze 0.5.0; commit česky
       s `#208`; hlavička `**Stav:**` a `python3 scripts/tasks-index.py`
       ve stejném commitu. **Push jen na pokyn.**
+
+## Výsledek
+
+### Co vzniklo
+
+- `DsConfig.target` (`shpd` / `legacy`, chybí = `shpd`), kontrola
+  v `lookup_problems`; `lookup show` řádek `target`, `config-check` počty
+  podle druhu cíle (`3 DS: 2 shpd, 1 legacy`).
+- `client.py`: `LegacyClient` vedle `ShpdClient`, společný protokol
+  `DeliveryClient`, sdílené `interpret_response` a `_post` (timeout
+  a síťová chyba = retry; eventy `legacy_timeout`, `legacy_http_error`).
+  `message_id` se ukládá jako text (starý Shipard vrací číslo, u
+  `outbox` `0`).
+- Worker dostává `clients` podle druhu cíle a vybírá jedním řádkem
+  v `_process`. `queue.db` verze 3: `attempts.target`; `trace` a `queue
+  show` u pokusu ukazují `→ legacy` / `→ shpd`, event `delivered` má pole
+  `target`.
+- Zpráva bez `Message-ID`: `nomid-…` jde jako `X-Idempotency-Key` jen do
+  starého Shipardu (tam je povinný); vynechání pro Nový Shipard se
+  přesunulo z workeru do `ShpdClient`.
+- `tls.assess(..., path=)`: mimo `/etc/letsencrypt/` rada „renew the
+  certificate and copy it to <cesta>, then systemctl reload postfix“.
+- `deploy/lookup.example.json` se záznamem `legacy` a jen se
+  syntetickými id a adresami.
+
+### Odchylky od zadání
+
+- Kontrakt starého Shipardu 404 nezná (neznámá schránka není chyba),
+  testují se 400 / 401 / 413 / 422 / 5xx. Troubleshooting popisuje 404
+  jako špatné `api_url`.
+- Opakování vrací 201 s `idempotent_replay: true` (kontrakt), ne 200
+  z #208 D23 — `interpret_response` beze změny logiky.
+
+### Ověřeno na testovacím serveru (0.5.0, ruční `lookup.json`)
+
+| Případ | Výsledek |
+|---|---|
+| `upgrade` z 0.4.1 | 0.5.0, `queue.db` migrována, služby běží |
+| `config-check`, `lookup show` | `2 DS: 1 shpd, 1 legacy`, `target legacy`, klíč jen prefixem |
+| zpráva bez schránky do starého zdroje dat | 201, `trace`: `HTTP 201 delivered → legacy`, id 1070 |
+| se schránkou (`--vedeni`) | 201, id 1071 |
+| Nový Shipard vedle toho | 201 `→ shpd`, `MSG-…` |
+| doručená položka přepnutá na dead letter a `queue retry` | 201 `(idempotent replay)`, týž `message_id` 1070 |
+| špatný klíč | dead letter `HTTP 401: unauthorized`, po vrácení klíče `queue retry` → 201 |
+| `"target": "neco"` | `config-check` FAIL s cestou, exit 1; lookup-sync (nainstalovaný kód, odpověď hostingu podvržená) soubor nezapsal, `lookup_sync_failed` |
+| `doctor`, certifikát mimo `/etc/letsencrypt/` (10 dní) | FAIL s radou ruční obnovy |
+
+Poštovní klíč testovacího zdroje dat starého Shipardu se při ověření
+přegeneroval (`--rotate`) a je jen v `lookup.json` testovacího serveru.
