@@ -88,19 +88,85 @@ git_src() {
     as_service git -C "$SRC_DIR" "$@"
 }
 
-have_venv() {
-    [[ -x "$ADMIN" ]]
+# venv_cfg_version <pyvenv.cfg> — major.minor of the Python the venv was
+# made for: key `version`, else `version_info` (virtualenv); empty when
+# neither is there.
+venv_cfg_version() {
+    local key v
+    [[ -r "$1" ]] || return 0
+    for key in version version_info; do
+        v="$(sed -n -E "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*([0-9]+\.[0-9]+).*/\1/p" "$1" | head -n1)"
+        if [[ -n "$v" ]]; then
+            echo "$v"
+            return 0
+        fi
+    done
+}
+
+# venv_state [dir] — the one place that judges a venv (#208 U42). Sets
+#   VENV_STATE  missing  no directory or no bin/python
+#               stale    major.minor from pyvenv.cfg differs from the system
+#                        python3: an OS upgrade replaced the interpreter and
+#                        the packages sit in lib/python<old>/ (a bugfix
+#                        release changes nothing, the venv survives it)
+#               broken   versions match (or pyvenv.cfg has none), but
+#                        `import mail_router` fails or the admin entry
+#                        point is missing
+#               ok       otherwise
+#   VENV_PY     the venv's major.minor (empty when pyvenv.cfg has none)
+#   SYS_PY      the system python3's major.minor (empty when unknown)
+# Without an argument it judges $VENV_DIR, once per process: ensure_venv and
+# pip_install drop the cache (venv_state_reset).
+VENV_STATE="" VENV_PY="" SYS_PY="" VENV_STATE_DIR=""
+venv_state() {
+    if [[ $# -eq 0 ]]; then
+        [[ "$VENV_STATE_DIR" == "$VENV_DIR" ]] && return 0
+        set -- "$VENV_DIR"
+    fi
+    local dir="$1"
+    VENV_STATE_DIR="$dir"
+    VENV_PY="$(venv_cfg_version "$dir/pyvenv.cfg")"
+    SYS_PY="$( (python3 --version 2>&1 || true) | sed -n -E 's/^Python ([0-9]+\.[0-9]+).*/\1/p')"
+    if [[ ! -x "$dir/bin/python" ]]; then
+        VENV_STATE=missing
+    elif [[ -n "$VENV_PY" && -n "$SYS_PY" && "$VENV_PY" != "$SYS_PY" ]]; then
+        VENV_STATE=stale
+    elif [[ -x "$dir/bin/shipard-mail-router-admin" ]] \
+        && (cd / && "$dir/bin/python" -c 'import mail_router') >/dev/null 2>&1; then
+        VENV_STATE=ok
+    else
+        VENV_STATE=broken
+    fi
+}
+
+venv_state_reset() {
+    VENV_STATE_DIR=""
+}
+
+# "venv for Python 3.12, system python3 is 3.14" (state stale).
+venv_stale_msg() {
+    echo "venv for Python $VENV_PY, system python3 is $SYS_PY"
+}
+
+# Data verbs need a venv that works; stale gets its own advice (#208 U45).
+require_venv() {
+    venv_state
+    case "$VENV_STATE" in
+        ok) ;;
+        stale) die "$(venv_stale_msg) — sudo shpd-mail upgrade" ;;
+        *) die "venv is missing or broken ($VENV_DIR): sudo shpd-mail install" ;;
+    esac
 }
 
 admin() {
-    have_venv || die "venv is missing or broken ($VENV_DIR): sudo shpd-mail install"
+    require_venv
     as_service "$ADMIN" --config "$CONFIG" "$@"
 }
 
 # The few admin verbs that write outside the router's own directories
 # (/etc/rspamd, /etc/postfix) or read root-only files run as root.
 admin_root() {
-    have_venv || die "venv is missing or broken ($VENV_DIR): sudo shpd-mail install"
+    require_venv
     [[ $EUID -eq 0 ]] || die "'${VERB:-<verb>}' needs root: sudo shpd-mail ${VERB:-<verb>}"
     (cd / && "$ADMIN" --config "$CONFIG" "$@")
 }
@@ -184,14 +250,30 @@ ensure_dirs() {
     fi
 }
 
+create_venv() {
+    as_service python3 -m venv "$VENV_DIR"
+    as_service "$VENV_DIR/bin/pip" install --quiet --upgrade pip wheel
+    venv_state_reset
+    venv_state
+    info "created venv $VENV_DIR (Python ${VENV_PY:-?})"
+}
+
+# A stale venv (#208 U43) is deleted and made again — it holds no data, only
+# packages for an interpreter that is gone. Only stale: a broken venv is
+# kept, the package step (pip_install deps) installs into it.
 ensure_venv() {
-    if [[ -x "$VENV_DIR/bin/python" ]]; then
-        info "venv exists"
-    else
-        as_service python3 -m venv "$VENV_DIR"
-        as_service "$VENV_DIR/bin/pip" install --quiet --upgrade pip wheel
-        info "created venv $VENV_DIR"
-    fi
+    venv_state
+    case "$VENV_STATE" in
+        missing) create_venv ;;
+        stale)
+            info "$(venv_stale_msg) — recreating"
+            rm -rf --one-file-system "$VENV_DIR"
+            create_venv
+            ;;
+        broken) info "venv exists (Python ${VENV_PY:-?}), but 'import mail_router' fails — the package step reinstalls it" ;;
+        ok) info "venv exists (Python ${VENV_PY:-?})" ;;
+    esac
+    venv_state_reset
 }
 
 # Non-editable install (U2): the running daemons never see a half-pulled
@@ -200,6 +282,7 @@ pip_install() {
     local args=(install --quiet)
     [[ "$1" == "no-deps" ]] && args+=(--no-deps)
     as_service "$VENV_DIR/bin/pip" "${args[@]}" "$SRC_DIR"
+    venv_state_reset
     info "installed shipard-mail-router $(installed_version) ($1)"
 }
 
@@ -410,9 +493,9 @@ EOF
 EOF
 }
 
-# upgrade_plan <from> <to> <full> — which steps the diff needs; sets UP_*.
-# Called before the pull (for the printed plan) and again by the pulled
-# script after it, so a new version decides its own steps.
+# upgrade_plan <from> <to> <full> — which steps the diff and the venv need;
+# sets UP_*. Called before the pull (for the printed plan) and again by the
+# pulled script after it, so a new version decides its own steps.
 upgrade_plan() {
     local changed full=$3
     changed="$(git_src diff --name-only "$1" "$2")"
@@ -424,12 +507,46 @@ upgrade_plan() {
     grep -qx 'pyproject.toml' <<<"$changed" && UP_DEPS=1
     grep -q '^mail_router/' <<<"$changed" && UP_CODE=1
     grep -q '^deploy/systemd/' <<<"$changed" && UP_UNITS=1
+    # A venv made for another Python (an OS upgrade) or one that cannot
+    # import the package is repaired whatever the diff says (#208 U44):
+    # pip with dependencies, the schema step and a restart.
+    venv_state
+    UP_VENV=0 UP_VENV_RECREATE=0
+    case "$VENV_STATE" in
+        stale) UP_VENV=1 UP_VENV_RECREATE=1 ;;
+        broken) UP_VENV=1 ;;
+    esac
+    [[ $UP_VENV -eq 1 ]] && UP_DEPS=1
     [[ $UP_DEPS -eq 1 || $UP_CODE -eq 1 || $UP_UNITS -eq 1 ]] && UP_RESTART=1
     return 0
 }
 
 plan_line() {
     if [[ $1 -eq 1 ]]; then info "[run]  $2"; else info "[skip] $2"; fi
+}
+
+# upgrade_print_plan <pull> — the steps upgrade_plan chose.
+upgrade_print_plan() {
+    step "plan"
+    [[ $1 -eq 1 ]] && plan_line 1 "git pull --ff-only"
+    plan_line "$UP_PKGS" "install missing OS packages (deploy/packages.txt)"
+    if [[ $UP_VENV_RECREATE -eq 1 ]]; then
+        plan_line 1 "recreate venv (Python $VENV_PY → $SYS_PY)"
+    fi
+    if [[ $UP_VENV -eq 1 ]]; then
+        plan_line 1 "pip install with dependencies (venv repair)"
+    elif [[ $UP_DEPS -eq 1 ]]; then
+        plan_line 1 "pip install with dependencies (pyproject.toml)"
+    else
+        plan_line "$UP_CODE" "pip install --no-deps (mail_router/)"
+    fi
+    plan_line "$((UP_CODE | UP_DEPS))" "migrate queue.db / journal.db schema (only adds, #208 U12)"
+    plan_line "$UP_UNITS" "refresh systemd units + daemon-reload (deploy/systemd/)"
+    plan_line "$UP_RSPAMD" "copy rspamd configuration, restart rspamd if changed ($RSPAMD_SRC/)"
+    plan_line "$UP_HOOK" "install the certbot deploy hook ($CERTBOT_HOOK_SRC)"
+    plan_line "$UP_RESTART" "systemctl restart $TARGET (timers: daemon-reload only)"
+    plan_line 1 "write $REVISION_FILE"
+    plan_line 1 "status"
 }
 
 cmd_upgrade() {
@@ -467,6 +584,13 @@ cmd_upgrade() {
     git_src rev-parse --abbrev-ref '@{upstream}' >/dev/null 2>&1 \
         || die "branch $branch has no upstream"
     info "branch $branch, clean"
+    venv_state
+    case "$VENV_STATE" in
+        ok) info "venv for Python ${VENV_PY:-?}" ;;
+        stale) info "$(venv_stale_msg) — will be recreated" ;;
+        broken) info "venv for Python ${VENV_PY:-?}: 'import mail_router' fails — will be reinstalled" ;;
+        missing) info "venv $VENV_DIR missing — sudo shpd-mail install" ;;
+    esac
 
     step "git fetch"
     git_src fetch --quiet
@@ -476,29 +600,33 @@ cmd_upgrade() {
     ahead="$(git_src rev-list --count '@{upstream}..HEAD')"
     [[ "$ahead" -eq 0 ]] || die "$ahead local commit(s) not in upstream — fast-forward impossible"
     if [[ "$count" -eq 0 && $full -eq 0 ]]; then
-        [[ $dry_run -eq 1 ]] || write_revision
-        echo "Already up to date ($old)."
+        upgrade_plan HEAD HEAD 0
+        if [[ $UP_VENV -eq 0 ]]; then
+            [[ $dry_run -eq 1 ]] || write_revision
+            echo "Already up to date ($old)."
+            return 0
+        fi
+        # No commits, but the venv needs a repair (#208 U44): the same
+        # steps, without pull — this script is the current one.
+        info "no incoming commits, but the venv needs a repair"
+        upgrade_print_plan 0
+        if [[ $dry_run -eq 1 ]]; then
+            echo "Dry run — nothing changed."
+            return 0
+        fi
+        write_revision
+        upgrade_run_steps
+        echo
+        echo "Venv repaired, still at $old"
+        echo
+        cmd_status || true
         return 0
     fi
     info "incoming commits: $count"
     git_src log --oneline --no-decorate 'HEAD..@{upstream}' | sed 's/^/      /'
 
     upgrade_plan HEAD '@{upstream}' "$full"
-    step "plan"
-    plan_line 1 "git pull --ff-only"
-    plan_line "$UP_PKGS" "install missing OS packages (deploy/packages.txt)"
-    if [[ $UP_DEPS -eq 1 ]]; then
-        plan_line 1 "pip install with dependencies (pyproject.toml)"
-    else
-        plan_line "$UP_CODE" "pip install --no-deps (mail_router/)"
-    fi
-    plan_line "$UP_CODE" "migrate queue.db / journal.db schema (only adds, #208 U12)"
-    plan_line "$UP_UNITS" "refresh systemd units + daemon-reload (deploy/systemd/)"
-    plan_line "$UP_RSPAMD" "copy rspamd configuration, restart rspamd if changed ($RSPAMD_SRC/)"
-    plan_line "$UP_HOOK" "install the certbot deploy hook ($CERTBOT_HOOK_SRC)"
-    plan_line "$UP_RESTART" "systemctl restart $TARGET (timers: daemon-reload only)"
-    plan_line 1 "write $REVISION_FILE"
-    plan_line 1 "status"
+    upgrade_print_plan 1
     if [[ $dry_run -eq 1 ]]; then
         echo "Dry run — nothing changed."
         return 0
@@ -524,9 +652,24 @@ upgrade_after_pull() {
     count="$(git_src rev-list --count "$old..HEAD")"
     upgrade_plan "$old" HEAD "$full"
     write_revision
+    upgrade_run_steps
+    echo
+    echo "Upgraded $old → $new ($count commits)"
+    echo
+    # The upgrade itself succeeded; a status problem is reported, not fatal.
+    cmd_status || true
+}
+
+# upgrade_run_steps — run what upgrade_plan chose (after the pull, or
+# without one when only the venv needs a repair).
+upgrade_run_steps() {
     if [[ $UP_PKGS -eq 1 ]]; then
         step "OS packages"
         install_packages
+    fi
+    if [[ $UP_VENV -eq 1 ]]; then
+        step "venv"
+        ensure_venv
     fi
     if [[ $UP_DEPS -eq 1 ]]; then
         step "package (with dependencies)"
@@ -557,17 +700,17 @@ upgrade_after_pull() {
     if [[ $UP_RESTART -eq 1 ]]; then
         step "restart"
         if systemctl is-active --quiet "$TARGET"; then
+            # Services that crash-looped on a broken venv may sit in
+            # `failed`; restart of the target starts them again.
+            if [[ $UP_VENV -eq 1 ]]; then
+                systemctl reset-failed "shipard-mail-router-*.service" 2>/dev/null || true
+            fi
             systemctl restart "$TARGET"
             info "$TARGET restarted"
         else
             info "$TARGET is not active — not starting it"
         fi
     fi
-    echo
-    echo "Upgraded $old → $new ($count commits)"
-    echo
-    # The upgrade itself succeeded; a status problem is reported, not fatal.
-    cmd_status || true
 }
 
 # unit_state <unit> [enabled] — services are started by the target
@@ -604,10 +747,25 @@ last_run() {
 }
 
 cmd_status() {
-    local version hash
-    version="$(installed_version || echo "not installed")"
+    local hash venv_note=""
     hash="$(installed_revision)"
-    echo "shipard-mail-router $version ($hash)"
+    venv_state
+    case "$VENV_STATE" in
+        ok) echo "shipard-mail-router $(installed_version || echo "?") ($hash)" ;;
+        missing)
+            echo "shipard-mail-router not installed ($hash)"
+            venv_note="venv missing — sudo shpd-mail install"
+            ;;
+        # The version cannot be read: the venv's Python has no package (U45).
+        stale)
+            venv_note="venv for Python $VENV_PY, system $SYS_PY — sudo shpd-mail upgrade"
+            echo "shipard-mail-router ($hash): $venv_note"
+            ;;
+        broken)
+            venv_note="'import mail_router' fails — sudo shpd-mail install"
+            echo "shipard-mail-router ($hash): $venv_note"
+            ;;
+    esac
     echo
     echo "Units:"
     unit_state "$TARGET" enabled
@@ -628,9 +786,12 @@ cmd_status() {
     last_run report shipard-mail-router-report.service
 
     echo
-    if ! have_venv; then
-        echo "Queue and lookup: venv missing — sudo shpd-mail install"
+    if [[ "$VENV_STATE" == missing ]]; then
+        echo "Queue and lookup: $venv_note"
         return 0
+    elif [[ "$VENV_STATE" != ok ]]; then
+        echo "Queue and lookup: n/a, $venv_note"
+        return 1
     fi
     # The same services the report sends to the hosting (#208 U39).
     local services_json
@@ -722,12 +883,15 @@ cmd_doctor() {
 
     # venv
     local venv_ok=0 version expected
-    if ! have_venv; then
-        fail "venv $VENV_DIR missing or without shipard-mail-router — sudo shpd-mail install"
-    elif ! version="$(installed_version)"; then
-        fail "venv exists but 'import mail_router' fails — sudo shpd-mail install"
-    else
+    venv_state
+    case "$VENV_STATE" in
+        missing) fail "venv $VENV_DIR missing — sudo shpd-mail install" ;;
+        stale) fail "$(venv_stale_msg) (OS upgrade?) — sudo shpd-mail upgrade" ;;
+        broken) fail "venv exists but 'import mail_router' fails — sudo shpd-mail install" ;;
+    esac
+    if [[ "$VENV_STATE" == ok ]]; then
         venv_ok=1
+        version="$(installed_version || echo "?")"
         expected="$(pyproject_version)"
         if [[ "$version" == "$expected" ]]; then
             ok "venv, mail_router $version"
@@ -1173,5 +1337,5 @@ main() {
     esac
 }
 
-main "$@"
-exit $?
+# Only when executed: tests source the file to call single functions.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; exit $?; fi
