@@ -216,8 +216,30 @@ do ostatních klíčů `main.cf`. Spusť ho po:
 
 ### TLS
 
-Certifikát se vydává na jméno stroje (Postfix `myhostname`), ručně
-a jednou; certbot ho pak sám obnovuje (`certbot.timer`) a deploy hook
+Certifikát musí pokrýt jméno stroje (Postfix `myhostname`), přímo nebo
+wildcardem o úroveň výš (`*.example.com` pokryje `mail.example.com`).
+Router čte jen cesty v `config.yaml` — odkud certifikát pochází, mu je
+jedno. Dvě cesty, jak ho na stroj dostat:
+
+- **certbot na routeru** — certifikát na jméno stroje, obnova sama,
+- **certifikát nasazený ručně** — typicky wildcard, který se spravuje
+  jinde a na router se kopíruje.
+
+V obou případech platí: `config.yaml` → `postfix.tls_cert`
+a `postfix.tls_key`, pak `sudo shpd-mail postfix apply`. Klíče
+`smtpd_tls_cert_file` a `smtpd_tls_key_file` nastavuje `apply` — ruční
+úprava `main.cf` bez `config.yaml` funguje, ale `doctor` pak certifikát
+nehlídá (WARN „TLS certificate not managed“) a další `apply` ji nechá
+být, jen dokud v `config.yaml` cesty nejsou.
+
+`doctor` čte certifikát (první v souboru, tedy certifikát stroje, ne
+mezilehlý): po konci platnosti a méně než 14 dní do konce je FAIL, méně
+než 30 dní WARN, certifikát, který nepokryje `myhostname`, WARN.
+
+#### Certbot na routeru
+
+Certifikát se vydává na jméno stroje ručně a jednou; certbot ho pak sám
+obnovuje (`certbot.timer`) a deploy hook
 `/etc/letsencrypt/renewal-hooks/deploy/shpd-mail-postfix` reloadne
 Postfix. Ověření jména jde přes port 80, ten musí být na chvíli
 dosažitelný zvenku:
@@ -234,10 +256,38 @@ postfix:
   tls_key:  /etc/letsencrypt/live/<jméno stroje>/privkey.pem
 ```
 
-a `sudo shpd-mail postfix apply`. `doctor` čte certifikát: méně než 14 dní
-do konce platnosti je FAIL (obnova nefunguje — `systemctl status
-certbot.timer`, `certbot renew --dry-run`), méně než 30 dní WARN,
-certifikát bez jména `myhostname` WARN.
+a `sudo shpd-mail postfix apply`. FAIL v `doctor` u blížícího se konce
+platnosti tu znamená, že obnova nefunguje: `systemctl status
+certbot.timer`, `certbot renew --dry-run`.
+
+#### Certifikát nasazený ručně (wildcard)
+
+Certifikát se spravuje mimo router (třeba wildcard pro celou doménu)
+a na router se kopíruje. Certbot ani port 80 router nepotřebuje; hook
+certbotu, který nainstaluje `install`, nevadí — bez certifikátu certbotu
+se nespustí.
+
+```bash
+sudo install -d -m 0755 /etc/ssl/shpd/<doména>
+# certifikát včetně mezilehlých, klíč jen pro root:
+sudo install -m 0644 fullchain.pem /etc/ssl/shpd/<doména>/fullchain.pem
+sudo install -m 0600 privkey.pem   /etc/ssl/shpd/<doména>/privkey.pem
+```
+
+Do `config.yaml`:
+
+```yaml
+postfix:
+  tls_cert: /etc/ssl/shpd/<doména>/fullchain.pem
+  tls_key:  /etc/ssl/shpd/<doména>/privkey.pem
+```
+
+a `sudo shpd-mail postfix apply`. Obnova je ruční: nové soubory na tatáž
+místa a `sudo systemctl reload postfix` (cesty se nemění, `apply` není
+potřeba). Kopie musí být **aktuální** certifikát — `doctor` ukáže konec
+platnosti hned po nasazení. Upozornění 30 a 14 dní před koncem
+platnosti je tu jediná připomínka obnovy; texty `doctor` dnes radí
+certbot, u ručního certifikátu je čti jako „obnov a nakopíruj“.
 
 ### DNS
 

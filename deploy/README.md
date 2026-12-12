@@ -14,7 +14,8 @@ a vydání certifikátu.
   záznam zpátky na totéž jméno. Záznamy obecně popisuje
   `docs/operations.md` → DNS.
 - **Certifikát** se vydává až po instalaci (certbot nainstaluje `install`),
-  viz `docs/operations.md` → TLS.
+  nebo se nasadí ručně (wildcard spravovaný jinde), viz
+  `docs/operations.md` → TLS.
 
 ## 2. Instalace
 
