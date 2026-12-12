@@ -16,13 +16,15 @@ navazují.
 
 ## Stav
 
-Celkem 7 tasků: **hotovo** 7.
+Celkem 8 tasků: **naplánováno** 1 · **hotovo** 7.
 
 Zdroj pravdy je řádek `**Stav:**` v hlavičce každého tasku; tato
 tabulka je generovaná (`scripts/tasks-index.py`). Hotové tasky se
 nevypisují — níže je jen to, co není dokončené.
 
-Všechny tasky jsou hotové.
+| Task | Stav | Poznámka |
+|------|------|----------|
+| `legacy-delivery.md` | naplánováno |  |
 
 <!-- STAV:END -->
 
@@ -37,6 +39,7 @@ Všechny tasky jsou hotové.
 | [`hosting-report.md`](hosting-report.md) | #208 etapa 3 — report stavu a denních počtů do hostingu (D9–D14) |
 | [`antispam-postfix.md`](antispam-postfix.md) | #208 etapa 4 — rspamd a ClamAV, `shpd-mail postfix check\|apply`, policy ve fázi DATA, TLS a DNS v `doctor` (D15–D22) |
 | [`venv-python-upgrade.md`](venv-python-upgrade.md) | venv po upgradu Pythonu v OS — `status`, `doctor`, `install` a `upgrade` ho poznají a opraví |
+| [`legacy-delivery.md`](legacy-delivery.md) | #208 etapa 5 — doručení do starého Shipardu, `target` v lookupu (D23–D29) |
 
 ---
 
