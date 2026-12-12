@@ -279,6 +279,37 @@ shpd opakovaně selhává. Problém je na shpd straně, ne v routeru.
 2. Po opravě dej mail z DLQ manuálně zpět do `pending` — viz
    `operations.md#dead-letter-replay`.
 
+## Služby padají s `ModuleNotFoundError` po upgradu OS
+
+**Příznak:** po `do-release-upgrade` (např. Ubuntu 24.04 → 26.04) padají
+všechny tři služby dokola s `ModuleNotFoundError: No module named
+'mail_router'`. `status` a `doctor` hlásí `venv for Python 3.12, system
+python3 is 3.14`.
+
+**Příčina:** upgrade OS vyměnil systémový Python. `venv/bin/python` je
+symlink na `/usr/bin/python3`, takže existuje dál a spouští novou verzi,
+ale balíčky leží v `lib/python3.12/site-packages`, kam nová verze nevidí.
+
+**Pošta se neztrácí:** policy ani LMTP neodpovídají, Postfix proto
+odesílatelům vrací dočasnou chybu (4xx) a ti to zkoušejí znovu. Po opravě
+pošta dorazí sama.
+
+**Fix:** jeden příkaz, který venv smaže, vytvoří znovu pro nový Python,
+nainstaluje balíček, spustí migraci schématu a restartuje target. Funguje
+i bez nových commitů:
+
+```bash
+sudo shpd-mail upgrade --dry-run   # plán: recreate venv (Python 3.12 → 3.14), …
+sudo shpd-mail upgrade
+sudo shpd-mail doctor
+```
+
+Venv nenese žádná data (config, lookup a fronta jsou jinde), smazat ho je
+bezpečné. `sudo shpd-mail install` venv opraví taky, jen target
+nerestartuje. Venv, kterému chybí balíček, ale verze Pythonu sedí
+(`'import mail_router' fails`), se nemaže, jen se do něj balíček
+doinstaluje.
+
 ## Worker restart loop
 
 Typicky chyba v `config.yaml`. Služba při startu config validuje a při
@@ -288,6 +319,9 @@ bez restartů:
 ```bash
 sudo shpd-mail config-check
 ```
+
+Padají-li všechny tři služby s `ModuleNotFoundError`, je to venv po
+upgradu OS — viz [výše](#služby-padají-s-modulenotfounderror-po-upgradu-os).
 
 ## Lookup.json se nereloaduje
 

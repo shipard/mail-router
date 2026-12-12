@@ -52,6 +52,22 @@ sudo shpd-mail upgrade             # pull a jen ty kroky, které diff potřebuje
 Restartuje jen při změně kódu, závislostí nebo unit; mountů nesahá.
 Podrobně `deploy/README.md` → Upgrade.
 
+### Upgrade OS
+
+Upgrade mezi verzemi Ubuntu (`do-release-upgrade`) vymění systémový
+Python a venv routeru tím přestane fungovat — služby padají
+s `ModuleNotFoundError`, Postfix mezitím poštu odkládá. Hned po upgradu
+OS proto:
+
+```bash
+sudo shpd-mail upgrade      # venv znovu pro nový Python, i bez nových commitů
+sudo shpd-mail doctor
+```
+
+`status` a `doctor` zastaralý venv hlásí (`venv for Python 3.12, system
+python3 is 3.14`). Podrobně `troubleshooting.md` → Služby padají
+s `ModuleNotFoundError` po upgradu OS.
+
 ## Systemd management
 
 Router se ovládá přes `shipard-mail-router.target`, který sdružuje všechny tři

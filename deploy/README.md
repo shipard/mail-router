@@ -283,6 +283,14 @@ verze skriptu, která tyto kroky nezná — tam ještě `sudo shpd-mail
 install`. `main.cf` nemění — potom jednou `sudo shpd-mail postfix check`
 a `sudo shpd-mail postfix apply`. `doctor` pak hlásí stav všech částí.
 
+**Venv po upgradu OS (0.4.1):** `upgrade` před `git fetch` zkontroluje
+venv. Když je vytvořený pro jinou verzi Pythonu než systémový `python3`
+(major.minor, typicky po `do-release-upgrade`), smaže ho a vytvoří znovu;
+když verze sedí, ale balíček nejde importovat, jen ho doinstaluje. Pak
+`pip install` se závislostmi, migrace schématu a restart targetu — i když
+žádné nové commity nejsou. `--dry-run` opravu jen vypíše. `install`
+venv opraví stejně, jen bez restartu.
+
 `upgrade` nesahá na mounty, `/etc/shipard-mail-router/` ani `main.cf`
 Postfixu (to dělá jen `postfix apply`). Nová
 volba configu se v šabloně objeví, ale do existujícího configu ji musí
